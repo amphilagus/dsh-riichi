@@ -1,0 +1,11 @@
+node_modules
+lib
+.DS_Store
+*.log
+.env
+engine/.venv
+engine/__pycache__
+engine/**/__pycache__
+engine/.pytest_cache
+engine/*.egg-info
+engine/.ruff_cache

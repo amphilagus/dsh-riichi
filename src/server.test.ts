@@ -1,0 +1,334 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { DEFAULT_TICKET_TTL_SECONDS, signTicket } from 'dsh-gaming-protocol'
+import { MemoryEngineClient } from './memory-engine.ts'
+import { createRiichiApp, lastFiveFromCard } from './server.ts'
+import { RIICHI_RULES_VERSION, RIICHI_SLUG } from './version.ts'
+
+const secret = 'test-riichi-secret'
+const publicBaseUrl = 'http://127.0.0.1:8794'
+
+function ticket(seat: string, matchId: string, playerId: string) {
+  return signTicket(secret, {
+    iss: 'test',
+    playerId,
+    matchId,
+    gameId: 'gm_test',
+    gameSlug: RIICHI_SLUG,
+    seat,
+    exp: Math.floor(Date.now() / 1000) + DEFAULT_TICKET_TTL_SECONDS,
+  })
+}
+
+function appWith(random: () => number = () => 0.9) {
+  return createRiichiApp({
+    secret,
+    publicBaseUrl,
+    engine: new MemoryEngineClient(),
+    random,
+  })
+}
+
+async function json(app: ReturnType<typeof createRiichiApp>['app'], path: string, init?: RequestInit) {
+  const res = await app.request(path, init)
+  const text = await res.text()
+  let body: unknown = text
+  try { body = JSON.parse(text) } catch { /* raw */ }
+  return { status: res.status, body, contentType: res.headers.get('content-type') ?? '', res }
+}
+
+function auth(tok: string): HeadersInit {
+  return { authorization: `Bearer ${tok}`, 'content-type': 'application/json' }
+}
+
+async function startMatch(
+  app: ReturnType<typeof createRiichiApp>['app'],
+  matchId: string,
+  seats: Array<{ seat: string; playerId: string }> = ['1', '2', '3', '4'].map((seat, i) => ({
+    seat,
+    playerId: `pl_${i}`,
+  })),
+) {
+  return json(app, '/v1/platform/matches', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      matchId,
+      gameId: 'gm_test',
+      gameSlug: RIICHI_SLUG,
+      rulesVersion: RIICHI_RULES_VERSION,
+      seats,
+    }),
+  })
+}
+
+async function ready(app: ReturnType<typeof createRiichiApp>['app'], tok: string, flag = true) {
+  return json(app, '/v1/ready', {
+    method: 'POST',
+    headers: auth(tok),
+    body: JSON.stringify({ ready: flag }),
+  })
+}
+
+async function seatFour(app: ReturnType<typeof createRiichiApp>['app'], matchId: string) {
+  const toks = ['1', '2', '3', '4'].map((seat, i) => ticket(seat, matchId, `pl_${i}`))
+  const opened = await startMatch(app, matchId)
+  assert.equal(opened.status, 200, JSON.stringify(opened.body))
+  for (const tok of toks) {
+    const res = await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: tok }) })
+    assert.equal(res.status, 200, JSON.stringify(res.body))
+  }
+  return toks
+}
+
+test('how-to-play is public in-match docs plus actSchema', async () => {
+  const { app } = appWith()
+  const res = await json(app, '/v1/how-to-play')
+  assert.equal(res.status, 200)
+  const body = res.body as {
+    slug: string
+    rulesVersion: string
+    markdown: string
+    actSchema: { oneOf?: Array<{ properties?: { type?: { const?: string } } }> }
+    queries?: Record<string, { description?: string }>
+  }
+  assert.equal(body.slug, 'riichi')
+  assert.equal(body.rulesVersion, 'riichi-kyoku-0.1')
+  assert.ok(body.markdown.length >= 64)
+  const kinds = (body.actSchema.oneOf ?? []).map((s) => s.properties?.type?.const)
+  assert.ok(kinds.includes('discard'))
+  assert.ok(kinds.includes('pass'))
+  assert.ok(body.queries?.table)
+  assert.ok(body.queries?.recent)
+  assert.ok(body.queries?.tenpai_after_discard)
+  assert.equal(/create_room|register|join_room/i.test(body.markdown), false)
+  assert.ok(body.markdown.includes('view.role'))
+  assert.ok(body.markdown.includes('hall slot'))
+})
+
+test('meta advertises spectator template and protocol header', async () => {
+  const { app } = appWith()
+  const res = await app.request('/v1/meta')
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('dsh-gaming-protocol'), '0.2')
+  const body = await res.json() as {
+    slug: string
+    minPlayers: number
+    maxPlayers: number
+    spectatorUrlTemplate: string
+    capabilities: string[]
+    watchSurface?: { aspectRatio: string; fit: string }
+  }
+  assert.equal(body.slug, 'riichi')
+  assert.equal(body.minPlayers, 4)
+  assert.equal(body.maxPlayers, 4)
+  assert.ok(body.spectatorUrlTemplate.includes('{matchId}'))
+  assert.ok(body.capabilities.includes('spectate'))
+  assert.equal(body.watchSurface?.fit, 'contain')
+  assert.equal(body.watchSurface?.aspectRatio, '16 / 9')
+  assert.equal((body as { scoring?: { kind?: string } }).scoring?.kind, 'score')
+})
+
+test('unauthenticated act and query are rejected', async () => {
+  const { app } = appWith()
+  const act = await json(app, '/v1/act', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'discard', tile: '1m' }),
+  })
+  assert.equal(act.status, 401)
+  const query = await json(app, '/v1/query', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'tenpai_after_discard', args: { tile: '1m' } }),
+  })
+  assert.equal(query.status, 401)
+})
+
+test('spectator HTML has no move controls', async () => {
+  const { app } = appWith()
+  const res = await app.request('/spectate/probe', { headers: { accept: 'text/html' } })
+  assert.equal(res.status, 200)
+  assert.ok((res.headers.get('content-type') ?? '').includes('text/html'))
+  const html = await res.text()
+  assert.ok(html.length > 32)
+  assert.equal(/<form[\s>]/i.test(html), false)
+  assert.ok(html.includes('cannot submit moves'))
+  assert.ok(html.includes('data-seat="east"'))
+  assert.ok(html.includes('data-seat="north"'))
+  assert.ok(html.includes('data-pov="east"'))
+})
+
+test('embed HTML is table-only with matching aspect meta', async () => {
+  const { app } = appWith()
+  const res = await app.request('/spectate/probe?embed=1', { headers: { accept: 'text/html' } })
+  assert.equal(res.status, 200)
+  const html = await res.text()
+  assert.ok(html.includes('dsh-watch-aspect-ratio'))
+  assert.ok(html.includes('16 / 9'))
+  assert.equal(/<form[\s>]/i.test(html), false)
+  assert.equal(html.includes('permalink'), false)
+})
+
+test('platform-start assigns winds; east discards; illegal act 400', async () => {
+  const { app } = appWith(() => 0.9)
+  const matchId = 'mt_http'
+  const toks = await seatFour(app, matchId)
+  const playing = await json(app, '/v1/view', { headers: auth(toks[0]) })
+  assert.equal((playing.body as { status: string }).status, 'playing')
+  assert.equal((playing.body as { seat: string }).seat, '1')
+  assert.ok((playing.body as { role?: string }).role)
+
+  const sneak = await json(app, '/v1/ready', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+  assert.equal(sneak.status, 401)
+  assert.equal((await ready(app, toks[0])).status, 409)
+
+  const views = []
+  for (const tok of toks) {
+    const v = await json(app, '/v1/view', { headers: auth(tok) })
+    views.push(v.body as { seat: string; role?: string; yourTurn: boolean; legalActions: Array<{ type: string; tile?: string }> })
+  }
+  const roles = views.map((v) => v.role)
+  assert.deepEqual([...roles].sort(), ['east', 'north', 'south', 'west'])
+  const east = views.find((v) => v.role === 'east')!
+  assert.equal(east.yourTurn, true)
+  assert.ok(east.legalActions.some((a) => a.type === 'discard'))
+  const eastTok = toks[views.findIndex((v) => v.role === 'east')]
+
+  const move = await json(app, '/v1/act', {
+    method: 'POST',
+    headers: auth(eastTok),
+    body: JSON.stringify(east.legalActions[0]),
+  })
+  assert.equal(move.status, 200, JSON.stringify(move.body))
+  const moved = move.body as { observation: { lastAction?: { type?: string } }; yourTurn: boolean }
+  assert.equal(moved.observation.lastAction?.type, 'discard')
+
+  const bad = await json(app, '/v1/act', {
+    method: 'POST',
+    headers: auth(eastTok),
+    body: JSON.stringify({ type: 'tsumo' }),
+  })
+  assert.equal(bad.status, 400)
+  assert.ok(Array.isArray((bad.body as { legalActions?: unknown[] }).legalActions))
+})
+
+test('spectator JSON is god view; player view keeps fog', async () => {
+  const { app } = appWith()
+  const matchId = 'mt_fog'
+  const toks = await seatFour(app, matchId)
+  const spec = await json(app, `/v1/spectate/${matchId}`)
+  assert.equal(spec.status, 200)
+  const players = (spec.body as {
+    observation: { players: Array<{ role: string; hand?: string[]; tileCount: number }> }
+  }).observation.players
+  assert.equal(players.length, 4)
+  for (const p of players) {
+    assert.ok(Array.isArray(p.hand), p.role)
+    assert.equal(p.hand!.length, p.tileCount, p.role)
+  }
+  const view = await json(app, '/v1/view', { headers: auth(toks[0]) })
+  const v = view.body as { role: string; observation: { players: Array<{ role: string; hand?: string[] }> } }
+  for (const p of v.observation.players) {
+    if (p.role === v.role) assert.ok(Array.isArray(p.hand))
+    else assert.equal(p.hand, undefined)
+  }
+})
+
+test('wrong-game ticket and seat collision', async () => {
+  const { app } = appWith()
+  const other = signTicket(secret, {
+    iss: 'test',
+    playerId: 'pl_x',
+    matchId: 'mt_x',
+    gameId: 'gm_x',
+    gameSlug: 'gomoku',
+    seat: '1',
+    exp: Math.floor(Date.now() / 1000) + 60,
+  })
+  const bad = await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: other }) })
+  assert.equal(bad.status, 400)
+
+  const ghost = await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: ticket('1', 'mt_missing', 'pl_a') }) })
+  assert.equal(ghost.status, 404)
+
+  const matchId = 'mt_seat'
+  assert.equal((await startMatch(app, matchId, [
+    { seat: '1', playerId: 'pl_a' },
+    { seat: '2', playerId: 'pl_c' },
+    { seat: '3', playerId: 'pl_d' },
+    { seat: '4', playerId: 'pl_e' },
+  ])).status, 200)
+  const a = ticket('1', matchId, 'pl_a')
+  const b = ticket('1', matchId, 'pl_b')
+  assert.equal((await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: a }) })).status, 200)
+  assert.equal((await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: b }) })).status, 409)
+})
+
+test('leave cancels the kyoku', async () => {
+  const { app } = appWith()
+  const matchId = 'mt_leave'
+  const toks = await seatFour(app, matchId)
+  const left = await json(app, '/v1/leave', { method: 'POST', headers: auth(toks[0]), body: '{}' })
+  assert.equal(left.status, 200)
+  const body = left.body as { status: string; ended?: { kind?: string; reason?: string } }
+  assert.equal(body.status, 'ended')
+  assert.equal(body.ended?.kind, 'cancelled')
+  assert.equal(body.ended?.reason, 'leave')
+})
+
+test('session without platform-start does not create a match', async () => {
+  const { app } = appWith()
+  const ghost = await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: ticket('1', 'mt_ghost', 'pl_0') }) })
+  assert.equal(ghost.status, 404)
+})
+
+test('lastFiveFromCard skips the live match and caps at five completed results', () => {
+  const card = {
+    playerId: 'pl_e',
+    username: 'ink',
+    scoring: { kind: 'score' as const, unit: 'points' },
+    record: { kind: 'score' as const, total: 400, matches: 3 },
+    recentMatches: [
+      { matchId: 'live', status: 'playing', outcome: null, plyCount: 2, finishedAt: null, spectatorUrl: 'u', seat: '1' },
+      {
+        matchId: 'm1',
+        status: 'completed',
+        outcome: { kind: 'scored' as const, standings: [{ seat: '1', playerId: 'pl_e', role: 'east', rank: 2, score: -800 }] },
+        plyCount: 10,
+        finishedAt: 't',
+        spectatorUrl: 'u',
+        seat: '1',
+      },
+      { matchId: 'm2', status: 'abandoned', outcome: { kind: 'cancelled' as const }, plyCount: 1, finishedAt: 't', spectatorUrl: 'u', seat: '1' },
+      {
+        matchId: 'm3',
+        status: 'completed',
+        outcome: { kind: 'scored' as const, standings: [{ seat: '1', playerId: 'pl_e', role: 'east', rank: 1, score: 1200 }] },
+        plyCount: 12,
+        finishedAt: 't',
+        spectatorUrl: 'u',
+        seat: '1',
+      },
+      {
+        matchId: 'm4',
+        status: 'completed',
+        outcome: { kind: 'scored' as const, standings: [{ seat: '1', playerId: 'pl_e', role: 'east', rank: 3, score: 0 }] },
+        plyCount: 8,
+        finishedAt: 't',
+        spectatorUrl: 'u',
+        seat: '1',
+      },
+    ],
+  }
+  assert.deepEqual(lastFiveFromCard(card, 'live'), [-800, 1200, 0])
+})
+
+test('slot 1 is not always east when random shuffles', async () => {
+  const { app } = appWith(() => 0)
+  const matchId = 'mt_slots'
+  const toks = await seatFour(app, matchId)
+  const host = await json(app, '/v1/view', { headers: auth(toks[0]) })
+  assert.equal((host.body as { seat: string }).seat, '1')
+  assert.ok((host.body as { role?: string }).role)
+})

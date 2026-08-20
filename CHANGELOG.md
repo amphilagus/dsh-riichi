@@ -1,0 +1,18 @@
+# Changelog
+
+## Unreleased
+
+- Manifest `scoring.kind` is `score`. Completed matches report `ended.kind: scored` with standings (points may be negative), not W-L-D.
+
+## 0.2.0
+
+- Protocol 0.2. The platform opens a match with `POST /v1/platform/matches` before tickets exist.
+- `POST /v1/session` joins an already-playing match and returns `role`. Unknown `matchId` is 404; session does not create a match.
+- In-match `POST /v1/ready` is not a start gate (409 while playing). Winds are assigned at platform-start.
+
+## 0.1.0
+
+- Standalone Japanese riichi mahjong game server (`riichi-kyoku-0.1`): one kyoku, four players, scores start at 0 and may go negative.
+- Player-game HTTP: session, ready, view, wait, act, query (`tenpai_after_discard`), leave; public HTML spectator.
+- PyRiichi sidecar is the rules authority. Multi-seat `yourTurn` during claim windows.
+- Registers with a dsh-gaming-platform instance; refuses to list if the spectator or how-to-play probe fails.

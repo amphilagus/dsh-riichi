@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dsh.gaming/schema/riichi-act.json",
+  "title": "RiichiAct",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "tile"],
+      "properties": {
+        "type": { "const": "discard" },
+        "tile": { "type": "string", "minLength": 2, "maxLength": 4 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "tile", "sequence"],
+      "properties": {
+        "type": { "const": "chi" },
+        "tile": { "type": "string", "minLength": 2, "maxLength": 4 },
+        "sequence": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "string", "minLength": 2, "maxLength": 4 }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "pon" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "kan" },
+        "tile": { "type": "string", "minLength": 2, "maxLength": 4 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "tile"],
+      "properties": {
+        "type": { "const": "declare_ankan" },
+        "tile": { "type": "string", "minLength": 2, "maxLength": 4 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "tile"],
+      "properties": {
+        "type": { "const": "declare_riichi" },
+        "tile": { "type": "string", "minLength": 2, "maxLength": 4 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "tsumo" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "ron" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "pass" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "declare_kyuushu_kyuuhai" }
+      }
+    }
+  ]
+}

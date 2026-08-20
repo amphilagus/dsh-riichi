@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dsh.gaming/schema/riichi-view.json",
+  "title": "RiichiObservation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "rulesVersion",
+    "roundWind",
+    "roundNumber",
+    "honba",
+    "riichiSticks",
+    "dealer",
+    "wallRemaining",
+    "doraIndicators",
+    "scores",
+    "players",
+    "lastAction",
+    "waitingOn",
+    "kyokuEnded"
+  ],
+  "properties": {
+    "kind": { "const": "riichi" },
+    "rulesVersion": { "const": "riichi-kyoku-0.1" },
+    "roundWind": { "const": "east" },
+    "roundNumber": { "type": "integer", "minimum": 1 },
+    "honba": { "type": "integer", "minimum": 0 },
+    "riichiSticks": { "type": "integer", "minimum": 0 },
+    "dealer": { "type": "string", "enum": ["east", "south", "west", "north"] },
+    "wallRemaining": { "type": "integer", "minimum": 0 },
+    "doraIndicators": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "scores": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["east", "south", "west", "north"],
+      "properties": {
+        "east": { "type": "number" },
+        "south": { "type": "number" },
+        "west": { "type": "number" },
+        "north": { "type": "number" }
+      }
+    },
+    "players": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["role", "tileCount", "melds", "discards", "riichi"],
+        "properties": {
+          "role": { "type": "string", "enum": ["east", "south", "west", "north"] },
+          "tileCount": { "type": "integer", "minimum": 0 },
+          "melds": { "type": "array" },
+          "discards": { "type": "array", "items": { "type": "string" } },
+          "riichi": { "type": "boolean" },
+          "hand": { "type": "array", "items": { "type": "string" } },
+          "drawn": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "lastAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string" },
+            "tile": { "type": "string" },
+            "role": { "type": "string" }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
+    "waitingOn": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["east", "south", "west", "north"] }
+    },
+    "kyokuEnded": { "type": "boolean" }
+  }
+}
