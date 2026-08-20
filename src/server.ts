@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import {
+  DEPARTURE_REASONS,
   PROTOCOL_VERSION,
   POINTS_SCORING,
   lastFiveFromCard,
@@ -8,6 +9,7 @@ import {
   signEvent,
   spectatorUrlFor,
   verifyTicket,
+  type DepartureResolution,
   type GameManifest,
   type GamePlayerCard,
   type LastFiveMark,
@@ -15,6 +17,7 @@ import {
   type MatchOutcome,
   type MatchStanding,
   type PlayerRecord,
+  type PlatformDepartureRequest,
   type PlayerView,
   type SpectatorView,
   type UntaggedViewEvent,
@@ -63,6 +66,7 @@ interface MatchRecord {
   eventsBySeat: Map<string, EnginePlyEvent[]>
   lastSnap?: EngineSnapshot
   plyCount: number
+  departureIds: Set<string>
 }
 
 function bearer(header: string | undefined): string | undefined {
@@ -95,7 +99,6 @@ export function buildManifest(config: RiichiConfig): GameManifest {
     displayName: 'Riichi Mahjong (立直麻将)',
     minPlayers: MIN_PLAYERS,
     maxPlayers: MAX_PLAYERS,
-    turnTimeoutSeconds: 60,
     rulesVersion: RIICHI_RULES_VERSION,
     baseUrl,
     spectatorUrlTemplate: `${baseUrl}/spectate/{matchId}`,
@@ -344,6 +347,7 @@ export function createRiichiApp(config: RiichiConfig) {
       endedPosted: false,
       eventsBySeat: new Map(),
       plyCount: 0,
+      departureIds: new Set(),
     }
     assignWinds(match)
     const snap = await config.engine.create(match.matchId, config.seed)
@@ -362,6 +366,28 @@ export function createRiichiApp(config: RiichiConfig) {
   async function maybeEnd(match: MatchRecord) {
     if (match.status !== 'ended' || !match.outcome) return
     await postEvent(match, 'match_ended')
+  }
+
+  async function applyDeparture(
+    match: MatchRecord,
+    playerId: string,
+    reason: string,
+    departureId?: string,
+  ): Promise<{ duplicate?: boolean; resolution: DepartureResolution }> {
+    if (departureId && match.departureIds.has(departureId)) {
+      return { duplicate: true, resolution: 'already_resolved' }
+    }
+    if (!slotOf(match, playerId)) {
+      throw Object.assign(new Error('player is not seated'), { status: 404, code: 'not_seated' })
+    }
+    if (departureId) match.departureIds.add(departureId)
+    if (match.status === 'ended') return { resolution: 'already_resolved' }
+    match.status = 'ended'
+    match.outcome = { kind: 'cancelled', reason }
+    wake(match)
+    await maybeEnd(match)
+    void config.engine.destroy(match.matchId).catch(() => undefined)
+    return { resolution: 'ended' }
   }
 
   function loadTicket(c: { req: { header: (name: string) => string | undefined } }) {
@@ -437,6 +463,31 @@ export function createRiichiApp(config: RiichiConfig) {
       spectatorUrl: specUrl(match.matchId),
       seats: seatList(match),
     })
+  })
+
+  app.post('/v1/platform/matches/:matchId/departures', async (c) => {
+    if (bearer(c.req.header('authorization')) !== config.secret) {
+      return error(401, 'unauthorized', 'registration secret required')
+    }
+    const body = await c.req.json().catch(() => ({})) as Partial<PlatformDepartureRequest>
+    if (
+      typeof body.departureId !== 'string' || !body.departureId
+      || typeof body.playerId !== 'string' || !body.playerId
+      || !DEPARTURE_REASONS.includes(body.reason as never)
+    ) {
+      return error(400, 'bad_departure', 'departureId, playerId, and a valid reason are required')
+    }
+    const match = matches.get(c.req.param('matchId'))
+    if (!match) return error(404, 'no_match', 'unknown match')
+    try {
+      return c.json({ ok: true, ...await applyDeparture(match, body.playerId, body.reason!, body.departureId) })
+    } catch (err) {
+      return error(
+        (err as { status?: number }).status ?? 400,
+        (err as { code?: string }).code ?? 'bad_departure',
+        err instanceof Error ? err.message : 'bad departure',
+      )
+    }
   })
 
   app.post('/v1/session', async (c) => {
@@ -609,13 +660,7 @@ export function createRiichiApp(config: RiichiConfig) {
       if (!match) return error(404, 'no_match', 'unknown match')
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated')
-      if (match.status !== 'ended') {
-        match.status = 'ended'
-        match.outcome = { kind: 'cancelled', reason: 'leave' }
-        wake(match)
-        await maybeEnd(match)
-        void config.engine.destroy(match.matchId).catch(() => undefined)
-      }
+      await applyDeparture(match, claims.playerId, 'leave')
       return c.json(await viewFor(match, slotOf(match, claims.playerId) ?? viewSeat))
     } catch (err) {
       const status = (err as { status?: number }).status ?? 401

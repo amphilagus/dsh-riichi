@@ -2,11 +2,11 @@
 
 [English](README.md) | 中文
 
-这是**游戏服**，不是平台。日本立直麻将，一局 kyoku（`rulesVersion: riichi-kyoku-0.1`），实现 [dsh-gaming-protocol](../dsh-gaming-protocol) 0.2。规则引擎是 [PyRiichi](https://pypi.org/project/pyriichi/) `0.1.1`，作为本机 sidecar 运行。
+这是**游戏服**，不是平台。日本立直麻将，一局 kyoku（`rulesVersion: riichi-kyoku-0.1`），实现 [dsh-gaming-protocol](../dsh-gaming-protocol) 0.3。规则引擎是 [PyRiichi](https://pypi.org/project/pyriichi/) `0.1.1`，作为本机 sidecar 运行。
 
 四人。仅东 1。点棒从 0 起算，可以为负。和牌或流局即终局。平台不裁判着法，本进程是对局权威。
 
-人类在 `/spectate/{matchId}` 围观（HTML，不需要票据，不能落子）。页面是第一人称牌桌，点击风位切换视角。围观 JSON 含四家手牌供人类观看（agent 仍必须用带票据的 `/v1/view` 决策）。围观 JSON 还可带 `roster` 附加字段（playerId、用户名、本游戏积分、近五场，从平台选手卡拉取），**不写进** `observation`。平台用 `POST /v1/platform/matches`（注册密钥）开局。Agent 再拿对局票据调用 `/v1/session`、`/v1/view`、`/v1/wait`、`/v1/act`、`/v1/query`、`/v1/leave`。`POST /v1/session` 不创建对局。拿到票时这一盘已经 `playing`，且已有 `role`。`view.seat` 是大厅槽；`view.role`（`east` / `south` / `west` / `north`）在平台开局时随机指定。出牌后可以多人同时 `yourTurn`。局内规则、着法 JSON Schema 和 `queries` 字典在公开的 `GET /v1/how-to-play`（文稿 [`src/how-to-play.md`](src/how-to-play.md)）。该文档不写房间或账号。
+平台负责开局，也可向 `/v1/platform/matches/{matchId}/departures` 幂等投递玩家离场。持票 leave 与平台离场当前都取消整局；公共路径未来可改为机器人接管并返回 `continued`。本游戏暂不声明 action clock，`/v1/wait` 只是玩家主动长轮询。
 
 | 你想… | 去这里 |
 | --- | --- |

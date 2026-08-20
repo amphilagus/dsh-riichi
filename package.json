@@ -1,6 +1,6 @@
 {
   "name": "dsh-riichi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Japanese riichi mahjong (one kyoku) game server for the DSH gaming protocol.",
   "repository": "github:amphilagus/dsh-riichi",
   "type": "module",

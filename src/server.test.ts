@@ -110,7 +110,7 @@ test('meta advertises spectator template and protocol header', async () => {
   const { app } = appWith()
   const res = await app.request('/v1/meta')
   assert.equal(res.status, 200)
-  assert.equal(res.headers.get('dsh-gaming-protocol'), '0.2')
+  assert.equal(res.headers.get('dsh-gaming-protocol'), '0.3')
   const body = await res.json() as {
     slug: string
     minPlayers: number
@@ -127,6 +127,8 @@ test('meta advertises spectator template and protocol header', async () => {
   assert.equal(body.watchSurface?.fit, 'contain')
   assert.equal(body.watchSurface?.aspectRatio, '16 / 9')
   assert.equal((body as { scoring?: { kind?: string } }).scoring?.kind, 'score')
+  assert.equal('turnTimeoutSeconds' in body, false)
+  assert.equal('actionClock' in body, false)
 })
 
 test('unauthenticated act and query are rejected', async () => {
@@ -275,6 +277,27 @@ test('leave cancels the kyoku', async () => {
   assert.equal(body.status, 'ended')
   assert.equal(body.ended?.kind, 'cancelled')
   assert.equal(body.ended?.reason, 'leave')
+})
+
+test('platform departure uses the same cancellation policy and is idempotent', async () => {
+  const { app } = appWith()
+  const matchId = 'mt_platform_departure'
+  await seatFour(app, matchId)
+  const path = `/v1/platform/matches/${matchId}/departures`
+  const request = { departureId: 'dp_riichi_1', playerId: 'pl_0', reason: 'presence_timeout' }
+  assert.equal((await json(app, path, { method: 'POST', body: JSON.stringify(request) })).status, 401)
+  const departed = await json(app, path, {
+    method: 'POST', headers: auth(secret), body: JSON.stringify(request),
+  })
+  assert.deepEqual(departed.body, { ok: true, resolution: 'ended' })
+  const ended = await json(app, '/v1/view', { headers: auth(ticket('2', matchId, 'pl_1')) })
+  const outcome = (ended.body as { ended?: { kind?: string; reason?: string } }).ended
+  assert.equal(outcome?.kind, 'cancelled')
+  assert.equal(outcome?.reason, 'presence_timeout')
+  const duplicate = await json(app, path, {
+    method: 'POST', headers: auth(secret), body: JSON.stringify(request),
+  })
+  assert.deepEqual(duplicate.body, { ok: true, duplicate: true, resolution: 'already_resolved' })
 })
 
 test('session without platform-start does not create a match', async () => {
