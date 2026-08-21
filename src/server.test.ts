@@ -131,6 +131,29 @@ test('meta advertises spectator template and protocol header', async () => {
   assert.equal('actionClock' in body, false)
 })
 
+test('riichi tile SVGs are public and allowlisted', async () => {
+  const { app } = appWith()
+  const suited = ['m', 'p', 's'].flatMap((suit) =>
+    Array.from({ length: 9 }, (_, i) => `${i + 1}${suit}.svg`),
+  )
+  const honors = Array.from({ length: 7 }, (_, i) => `${i + 1}z.svg`)
+  const valid = [...suited, ...honors, 'r5m.svg', 'r5p.svg', 'r5s.svg', 'back.svg']
+
+  assert.equal(valid.length, 38)
+  for (const file of valid) {
+    const res = await app.request(`/tiles/${file}`)
+    assert.equal(res.status, 200, file)
+    assert.ok((res.headers.get('content-type') ?? '').includes('image/svg+xml'), file)
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=86400', file)
+    assert.ok((await res.text()).includes('<svg'), file)
+  }
+
+  assert.equal((await app.request('/tiles/0m.svg')).status, 404)
+  assert.equal((await app.request('/tiles/8z.svg')).status, 404)
+  assert.equal((await app.request('/tiles/1m.svg.exe')).status, 404)
+  assert.equal((await app.request('/tiles/%2e%2e%2fpackage.json')).status, 404)
+})
+
 test('unauthenticated act and query are rejected', async () => {
   const { app } = appWith()
   const act = await json(app, '/v1/act', {
@@ -159,6 +182,16 @@ test('spectator HTML has no move controls', async () => {
   assert.ok(html.includes('data-seat="east"'))
   assert.ok(html.includes('data-seat="north"'))
   assert.ok(html.includes('data-pov="east"'))
+  assert.ok(html.includes('/tiles/'))
+  assert.ok(html.includes('宝牌'))
+  assert.ok(html.includes('立直'))
+  assert.ok(html.includes('余牌'))
+  assert.ok(html.includes('r5[mps]'))
+  assert.ok(html.includes("meld.type === 'ankan'"))
+  assert.ok(html.includes("tileEl(code, markCalled ? 'called' : '')"))
+  assert.ok(html.includes("tileEl(drawn, 'drawn')"))
+  assert.ok(html.includes("tileEl(code, last ? 'last' : '')"))
+  assert.equal(html.includes('定缺'), false)
 })
 
 test('embed HTML is table-only with matching aspect meta', async () => {

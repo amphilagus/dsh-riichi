@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Spectator tiles now use the public-domain FluffyStuff SVG set, including honors, red fives, and tile backs. The watch UI gives wall count and dora indicators a clearer responsive layout.
 - Manifest `scoring.kind` is `score`. Completed matches report `ended.kind: scored` with standings (points may be negative), not W-L-D.
 - Protocol 0.3: platform-delivered departures share the ticket leave cancellation path and are idempotent. The unused manifest turn timeout was removed; no action clock is advertised.
 

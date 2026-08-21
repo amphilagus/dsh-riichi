@@ -25,6 +25,7 @@ import {
 import { EngineError, type EngineClient } from './engine-client.ts'
 import { riichiHowToPlay } from './how-to-play.ts'
 import { RIICHI_WATCH_SURFACE, renderSpectatorHtml } from './spectator-html.ts'
+import { tileSvg } from './tile-assets.ts'
 import { emptyObservation, type EnginePlyEvent, type EngineSnapshot, type RiichiObservation } from './types.ts'
 import { MAX_PLAYERS, MIN_PLAYERS, RIICHI_RULES_VERSION, RIICHI_SLUG, ROLES, type Role } from './version.ts'
 
@@ -411,6 +412,14 @@ export function createRiichiApp(config: RiichiConfig) {
   }))
   app.get('/v1/meta', (c) => c.json(manifest()))
   app.get('/v1/how-to-play', (c) => c.json(riichiHowToPlay()))
+  app.get('/tiles/:file', (c) => {
+    const file = c.req.param('file')
+    const body = tileSvg(file)
+    if (!body) return c.notFound()
+    c.header('Content-Type', 'image/svg+xml; charset=utf-8')
+    c.header('Cache-Control', 'public, max-age=86400')
+    return c.body(body)
+  })
 
   app.post('/v1/platform/matches', async (c) => {
     const token = bearer(c.req.header('authorization'))

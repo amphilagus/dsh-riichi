@@ -15,8 +15,7 @@ function spectatorScript(matchId: string, gameBaseUrl: string): string {
     const winds = ['east', 'south', 'west', 'north'];
     const labels = { east: '東', south: '南', west: '西', north: '北' };
     const relNames = ['self', 'right', 'across', 'left'];
-    const HONOR = { '1z': '東', '2z': '南', '3z': '西', '4z': '北', '5z': '白', '6z': '發', '7z': '中' };
-    const SUIT = { m: '万', p: '筒', s: '索' };
+    const tileBase = ${JSON.stringify(gameBaseUrl)} + '/tiles/';
     let pov = 'east';
     let lastData = null;
 
@@ -41,34 +40,14 @@ function spectatorScript(matchId: string, gameBaseUrl: string): string {
     function tileEl(code, extra) {
       const el = document.createElement('span');
       el.className = 'tile' + (extra ? ' ' + extra : '');
-      if (!code) {
-        el.classList.add('back');
-        return el;
-      }
-      el.title = code;
-      const red = code.charAt(0) === 'r';
-      const body = red ? code.slice(1) : code;
-      const honor = HONOR[body];
-      if (honor) {
-        el.classList.add('honor');
-        if (body === '5z') el.classList.add('dragon-white');
-        if (body === '6z') el.classList.add('dragon-green');
-        if (body === '7z') el.classList.add('dragon-red');
-        el.textContent = honor;
-        return el;
-      }
-      const n = body.charAt(0);
-      const suit = body.charAt(1);
-      el.classList.add(suit === 'm' ? 'man' : suit === 'p' ? 'pin' : 'sou');
-      if (red) el.classList.add('aka');
-      const rank = document.createElement('span');
-      rank.className = 'rank';
-      rank.textContent = red ? ('赤' + n) : n;
-      const mark = document.createElement('span');
-      mark.className = 'suit-mark';
-      mark.textContent = SUIT[suit] || suit || '';
-      el.appendChild(rank);
-      el.appendChild(mark);
+      const name = code && /^(r5[mps]|[1-9][mps]|[1-7]z)$/.test(code) ? code : 'back';
+      if (name === 'back') el.classList.add('back');
+      else el.title = code;
+      const img = document.createElement('img');
+      img.alt = code || '';
+      img.src = tileBase + name + '.svg';
+      img.draggable = false;
+      el.appendChild(img);
       return el;
     }
     function renderMeld(meld, ownerIndex) {
@@ -180,7 +159,6 @@ function spectatorScript(matchId: string, gameBaseUrl: string): string {
         parts.push('东' + (obs.roundNumber || 1));
         if (typeof obs.honba === 'number') parts.push('本场 ' + obs.honba);
         if (typeof obs.riichiSticks === 'number') parts.push('供托 ' + obs.riichiSticks);
-        if (typeof obs.wallRemaining === 'number') parts.push('余牌 ' + obs.wallRemaining);
       }
       if (obs.waitingOn && obs.waitingOn.length && data.status === 'playing') {
         parts.push('等待 ' + obs.waitingOn.map(windWord).join('/'));
@@ -190,6 +168,10 @@ function spectatorScript(matchId: string, gameBaseUrl: string): string {
 
       const center = document.getElementById('center');
       center.textContent = '';
+      const remain = document.createElement('div');
+      remain.className = 'wall-remain';
+      remain.textContent = '余牌 ' + (typeof obs.wallRemaining === 'number' ? obs.wallRemaining : '—');
+      center.appendChild(remain);
       const doraRow = document.createElement('div');
       doraRow.className = 'dora';
       const doraLabel = document.createElement('span');
@@ -372,35 +354,28 @@ export function renderSpectatorHtml(
     .seat.left .melds, .seat.right .melds, .seat.left .closed, .seat.right .closed { flex-direction: column; }
     .meld { display: inline-flex; gap: 0.04em; margin: 0 0.16em; padding: 0.08em; background: #0002; border-radius: 3px; }
     .drawn-gap { width: 0.45em; height: 0.45em; flex: 0 0 0.45em; }
-    .dora { display: flex; align-items: center; gap: 0.35em; }
+    .dora { display: flex; align-items: center; gap: 0.35em; flex-wrap: wrap; justify-content: center; }
     .dora-label, .last-cap, .muted { font-size: clamp(0.7rem, 2cqh, 1rem); color: #c4b49a; }
+    .wall-remain { font-size: clamp(0.85rem, 2.4cqh, 1.25rem); font-weight: 700; color: #e8c36a; }
     .last-act { display: flex; flex-direction: column; align-items: center; gap: 0.2em; }
     .tile {
-      display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
-      width: calc(var(--tile) * 0.73); height: var(--tile); box-sizing: border-box;
+      display: inline-flex; align-items: center; justify-content: center;
+      width: calc(var(--tile) * 0.75); height: var(--tile); box-sizing: border-box;
       background: #f4efe4; border: 1px solid #c4b8a4; border-radius: 0.16em;
-      font-size: calc(var(--tile) * 0.36); font-weight: 700; color: #1a1a1a; line-height: 1;
+      padding: 0.04em; line-height: 0; overflow: hidden;
       box-shadow: 0 1px 0 #8a7a68;
     }
+    .tile img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
     .seat.self .closed .tile, .center .tile {
-      width: calc(var(--tile-self) * 0.73); height: var(--tile-self);
-      font-size: calc(var(--tile-self) * 0.36);
+      width: calc(var(--tile-self) * 0.75); height: var(--tile-self);
     }
-    .tile .rank { font-size: 0.95em; }
-    .tile .suit-mark { font-size: 0.7em; opacity: 0.9; }
     .tile.back {
-      background: linear-gradient(180deg, #3a6ea5, #1e3f66); border-color: #142c48; color: transparent;
-      background-size: auto;
+      background: #e9a66f; border-color: #a95f38; padding: 0;
     }
-    .tile.man { color: #1a1a1a; }
-    .tile.pin { color: #1d4f91; }
-    .tile.sou { color: #1f7a3a; }
-    .tile.aka, .tile.dragon-red { color: #c41e3a; }
-    .tile.dragon-green { color: #1f7a3a; }
-    .tile.dragon-white { color: #444; background: #f7f4ee; }
+    .tile.back img { object-fit: cover; }
     .tile.called { transform: rotate(90deg); margin: 0 0.18em; }
     .tile.last { box-shadow: 0 0 0 2px #e8c36a; }
-    .tile.drawn { outline: 1px dashed #d4a84b; }
+    .tile.drawn { outline: 1px dashed #d4a84b; outline-offset: 1px; }
     .seat.to-move .plate { box-shadow: 0 0 0 1px #d4a84b; }
     .seat.winner .plate { box-shadow: 0 0 0 1px #81c995; }
   `
