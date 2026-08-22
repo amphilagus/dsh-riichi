@@ -25,6 +25,16 @@ function spectatorScript(matchId: string, gameBaseUrl: string): string {
     function windWord(role) {
       return labels[role] || role || '';
     }
+    function tileSortKey(code) {
+      const match = /^(r?)([1-9])([mpsz])$/.exec(code || '');
+      if (!match) return 9999;
+      return 'mpsz'.indexOf(match[3]) * 100 + Number(match[2]) * 2 + (match[1] ? 0 : 1);
+    }
+    function sortTiles(tiles) {
+      return tiles.slice().sort(function (a, b) {
+        return tileSortKey(a) - tileSortKey(b) || String(a).localeCompare(String(b));
+      });
+    }
     function endedText(ended) {
       if (!ended) return '';
       if (ended.kind === 'scored') {
@@ -95,19 +105,17 @@ function spectatorScript(matchId: string, gameBaseUrl: string): string {
       const tiles = player.hand;
       if (faceUp && Array.isArray(tiles) && tiles.length) {
         const drawn = player.drawn;
-        let skipped = false;
-        tiles.forEach(function (code) {
-          if (!skipped && drawn && code === drawn) {
-            skipped = true;
-            return;
-          }
+        const concealed = tiles.slice();
+        const drawnIndex = drawn ? concealed.indexOf(drawn) : -1;
+        const drawnTile = drawnIndex >= 0 ? concealed.splice(drawnIndex, 1)[0] : null;
+        sortTiles(concealed).forEach(function (code) {
           el.appendChild(tileEl(code));
         });
-        if (drawn) {
+        if (drawnTile) {
           const gap = document.createElement('span');
           gap.className = 'drawn-gap';
           el.appendChild(gap);
-          el.appendChild(tileEl(drawn, 'drawn'));
+          el.appendChild(tileEl(drawnTile, 'drawn'));
         }
         return;
       }
