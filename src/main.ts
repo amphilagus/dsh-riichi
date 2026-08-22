@@ -1,4 +1,5 @@
 import { serve } from '@hono/node-server'
+import { resolve } from 'node:path'
 import { startSidecar } from './engine-client.ts'
 import {
   assertPublicSpectatorReachable,
@@ -17,10 +18,14 @@ const config: RiichiConfig = {
   platformUrl: process.env.PLATFORM_URL,
   engine: sidecar.client,
   botActionDelayMs: Number(process.env.BOT_ACTION_DELAY_MS ?? 500),
+  dataDir: resolve(process.env.DATA_DIR ?? 'data'),
+  terminalRetryMs: Number(process.env.TERMINAL_RETRY_MS ?? 5000),
+  terminalEventTimeoutMs: Number(process.env.TERMINAL_EVENT_TIMEOUT_MS ?? 5000),
 }
 
 const port = Number(process.env.PORT ?? DEFAULT_PORT)
-const { app } = createRiichiApp(config)
+const runtime = createRiichiApp(config)
+const { app } = runtime
 
 const server = serve({ fetch: app.fetch, port, hostname: '0.0.0.0' }, (info) => {
   console.log(`dsh-riichi listening on 0.0.0.0:${info.port}`)
@@ -55,13 +60,19 @@ async function start() {
   await connectPlatform()
 }
 
-setInterval(() => {
+const heartbeatTimer = setInterval(() => {
   void heartbeat(config).catch((err) => {
     console.warn('heartbeat failed', err instanceof Error ? err.message : err)
   })
 }, 15_000)
+heartbeatTimer.unref?.()
 
+let shuttingDown = false
 function shutdown() {
+  if (shuttingDown) return
+  shuttingDown = true
+  clearInterval(heartbeatTimer)
+  runtime.stop()
   sidecar.stop()
   server.close()
 }

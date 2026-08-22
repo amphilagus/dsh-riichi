@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 from pyriichi import GamePhase
+from pyriichi.rules import RyuukyokuType
 
 from dsh_riichi_engine.adapter import ActError, MatchSession, ROLES, empty_observation
 
@@ -120,12 +123,49 @@ def test_outcome_allows_negative_scores_and_ranks():
     outcome = match.outcome()
     assert outcome is not None
     assert outcome["kind"] == "scored"
+    assert outcome["method"] == "Riichi score settlement"
     assert "winnerSeat" not in outcome
     by_role = {row["role"]: row for row in outcome["standings"]}
     assert by_role["south"]["score"] == -3000
     assert by_role["south"]["rank"] == 3
     assert by_role["west"]["rank"] == 3
     assert by_role["north"]["rank"] == 2
+
+
+def test_terminal_summary_captures_ron_scoring_and_abortive_draw():
+    match = MatchSession("mt_terminal_summary", seed=1)
+    match.engine._last_discarded_player = 2
+    win = SimpleNamespace(
+        han=3,
+        fu=40,
+        points=7700,
+        score_result=SimpleNamespace(is_tsumo=False),
+    )
+    match._capture_terminal_summary(
+        SimpleNamespace(winners=[1], win_results={1: win}, ryuukyoku=None)
+    )
+    assert match.terminal_method == "Ron win"
+    details = {row["label"]: row for row in match.terminal_details}
+    assert details["Win type"]["value"] == "ron"
+    assert details["Winners"]["value"] == "south"
+    assert details["Deal-in role"]["value"] == "west"
+    assert details["South han"]["value"] == 3
+    assert details["South fu"]["value"] == 40
+    assert details["South points"] == {
+        "label": "South points",
+        "value": 7700,
+        "unit": "points",
+    }
+
+    match._capture_terminal_summary(
+        SimpleNamespace(
+            winners=[],
+            win_results={},
+            ryuukyoku=SimpleNamespace(ryuukyoku_type=RyuukyokuType.KYUUSHU_KYUUHAI),
+        )
+    )
+    assert match.terminal_method == "Nine terminals abort"
+    assert match.terminal_details == [{"label": "Draw type", "value": "kyuushu_kyuuhai"}]
 
 
 def test_empty_observation_has_kind():

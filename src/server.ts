@@ -1,6 +1,8 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
+import { join } from 'node:path'
 import {
+  assertMatchEvent,
   DEPARTURE_REASONS,
   PROTOCOL_VERSION,
   POINTS_SCORING,
@@ -8,6 +10,7 @@ import {
   relateViewEvents,
   signEvent,
   spectatorUrlFor,
+  verifyEvent,
   verifyTicket,
   type DepartureResolution,
   type GameManifest,
@@ -28,6 +31,7 @@ import { EngineError, type EngineClient } from './engine-client.ts'
 import { riichiHowToPlay } from './how-to-play.ts'
 import { RIICHI_WATCH_SURFACE, renderSpectatorHtml } from './spectator-html.ts'
 import { tileSvg } from './tile-assets.ts'
+import { TerminalStore, type PersistedTerminalMatch } from './terminal-store.ts'
 import { emptyObservation, type EnginePlyEvent, type EngineSnapshot, type RiichiObservation } from './types.ts'
 import { MAX_PLAYERS, MIN_PLAYERS, RIICHI_RULES_VERSION, RIICHI_SLUG, ROLES, type Role } from './version.ts'
 
@@ -41,6 +45,14 @@ export interface RiichiConfig {
   seed?: number
   /** Delay between replacement actions. Defaults to 500ms; tests may use 0. */
   botActionDelayMs?: number
+  /** Durable terminal-match directory. Defaults to ./data; null is test-only in-memory mode. */
+  dataDir?: string | null
+  /** Delay between terminal outbox retries. Defaults to 5000ms. */
+  terminalRetryMs?: number
+  /** Timeout for one terminal-event delivery attempt. Defaults to 5000ms. */
+  terminalEventTimeoutMs?: number
+  /** Test seam for platform HTTP. Defaults to global fetch. */
+  fetchImpl?: typeof fetch
 }
 
 export type LastFiveResult = LastFiveMark
@@ -59,6 +71,7 @@ interface MatchRecord {
   matchId: string
   gameId: string
   gameSlug: string
+  spectatorUrl: string
   ticketSeats: Map<string, string>
   seats: Map<Role, string>
   roster: Map<Role, RosterEntry>
@@ -128,10 +141,41 @@ export function buildManifest(config: RiichiConfig): GameManifest {
 
 export function createRiichiApp(config: RiichiConfig) {
   const matches = new Map<string, MatchRecord>()
+  const terminalStore = new TerminalStore(config.dataDir === undefined ? join(process.cwd(), 'data') : config.dataDir)
+  const loadedTerminalMatches = terminalStore.all()
+  for (const record of loadedTerminalMatches) {
+    const event = verifyEvent(config.secret, record.event)
+    assertMatchEvent(event, { requireCompleteOutcome: true })
+    if (
+      event.spectatorUrl !== record.spectator.spectatorUrl
+      || event.plyCount !== record.plyCount
+      || JSON.stringify(event.outcome) !== JSON.stringify(record.spectator.ended)
+    ) {
+      throw new Error(`inconsistent terminal match ${record.matchId}`)
+    }
+  }
+  const terminalMatches = new Map(loadedTerminalMatches.map((record) => [record.matchId, record]))
+  const platformFetch = config.fetchImpl ?? fetch
+  const terminalDeliveries = new Set<string>()
+  let terminalRetryTimer: ReturnType<typeof setTimeout> | undefined
   const manifest = () => buildManifest(config)
 
   function specUrl(matchId: string): string {
     return spectatorUrlFor(manifest().spectatorUrlTemplate, matchId)
+  }
+
+  function spectatorUrlOf(matchId: string): string {
+    return terminalMatches.get(matchId)?.spectator.spectatorUrl ?? matches.get(matchId)?.spectatorUrl ?? specUrl(matchId)
+  }
+
+  function terminalRetryMs() {
+    const configured = config.terminalRetryMs ?? 5000
+    return Number.isFinite(configured) ? Math.max(1, Math.floor(configured)) : 5000
+  }
+
+  function terminalEventTimeoutMs() {
+    const configured = config.terminalEventTimeoutMs ?? 5000
+    return Number.isFinite(configured) ? Math.max(100, Math.floor(configured)) : 5000
   }
 
   function eventsForViewer(match: MatchRecord, viewer: string): PlayerView['events'] {
@@ -258,7 +302,7 @@ export function createRiichiApp(config: RiichiConfig) {
       ...(viewRole ? { role: viewRole } : {}),
       status: match.status,
       yourTurn,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       legalActions: yourTurn && snap ? snap.legalActions : [],
       observation: observationOf(match, role) as unknown as PlayerView['observation'],
       lastActionResult: match.lastError
@@ -276,7 +320,7 @@ export function createRiichiApp(config: RiichiConfig) {
     match.roster.set(seat, fallback)
     if (!config.platformUrl) return
     try {
-      const res = await fetch(
+      const res = await platformFetch(
         `${config.platformUrl.replace(/\/$/, '')}/v1/games/${RIICHI_SLUG}/players/${encodeURIComponent(playerId)}`,
         {
           headers: {
@@ -303,46 +347,102 @@ export function createRiichiApp(config: RiichiConfig) {
 
   function standingsFor(match: MatchRecord, snap: EngineSnapshot): MatchStanding[] {
     const engineOutcome = snap.outcome
-    if (!engineOutcome) return []
-    return engineOutcome.standings.map((row) => ({
+    if (!engineOutcome || engineOutcome.standings.length !== match.ticketSeats.size) {
+      throw new Error(`incomplete terminal standings for ${match.matchId}`)
+    }
+    const standings = engineOutcome.standings.map((row) => ({
       seat: slotOf(match, match.seats.get(row.role) ?? '') ?? String(row.enginePlayer + 1),
       playerId: match.seats.get(row.role) ?? '',
       role: row.role,
       rank: row.rank,
       score: row.score,
     }))
+    if (standings.some((row) => !row.seat || !row.playerId || !Number.isInteger(row.rank) || !Number.isFinite(row.score))) {
+      throw new Error(`invalid terminal standings for ${match.matchId}`)
+    }
+    return standings
   }
 
-  function applyEngineEnd(match: MatchRecord, snap: EngineSnapshot) {
+  function outcomeFor(match: MatchRecord, snap: EngineSnapshot): MatchOutcome {
+    if (!snap.outcome) throw new Error(`missing terminal outcome for ${match.matchId}`)
+    const details = [...(snap.outcome.details ?? [])]
+    const addDetail = (label: string, value: string | number | boolean, unit?: string) => {
+      if (details.length >= 16 || details.some((detail) => detail.label === label)) return
+      details.push({ label, value, ...(unit ? { unit } : {}) })
+    }
+    addDetail('Round', 'East 1')
+    addDetail('Wall remaining', snap.observation.wallRemaining, 'tiles')
+    if (snap.observation.doraIndicators.length > 0) {
+      addDetail('Dora indicators', snap.observation.doraIndicators.join(', '))
+    }
+    return {
+      kind: 'scored',
+      method: snap.outcome.method,
+      standings: standingsFor(match, snap),
+      details,
+    }
+  }
+
+  function persistEngineEnd(match: MatchRecord, snap: EngineSnapshot) {
     if (!snap.ended || match.status === 'ended') return
-    match.status = 'ended'
-    match.plyCount = snap.plyCount
-    match.lastSnap = snap
-    match.outcome = { kind: 'scored', standings: standingsFor(match, snap) }
-  }
-
-  async function postEvent(match: MatchRecord, kind: 'match_started' | 'match_ended') {
-    if (!config.platformUrl) return
-    if (kind === 'match_started' && match.startedPosted) return
-    if (kind === 'match_ended' && match.endedPosted) return
+    const outcome = outcomeFor(match, snap)
     const event: MatchEvent = {
-      kind,
+      kind: 'match_ended',
       matchId: match.matchId,
       gameId: match.gameId,
       gameSlug: match.gameSlug,
       rulesVersion: RIICHI_RULES_VERSION,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
+      seats: seatList(match),
+      occurredAt: new Date().toISOString(),
+      status: 'completed',
+      plyCount: snap.plyCount,
+      outcome,
+    }
+    assertMatchEvent(event, { requireCompleteOutcome: true })
+    const spectator: SpectatorView = {
+      matchId: match.matchId,
+      status: 'ended',
+      spectatorUrl: match.spectatorUrl,
+      observation: structuredClone(snap.observation) as unknown as SpectatorView['observation'],
+      ended: structuredClone(outcome),
+    }
+    const record = terminalStore.persist({
+      schemaVersion: 1,
+      matchId: match.matchId,
+      gameId: match.gameId,
+      gameSlug: match.gameSlug,
+      rulesVersion: RIICHI_RULES_VERSION,
+      status: 'ended',
+      plyCount: snap.plyCount,
+      spectator,
+      roster: structuredClone(rosterList(match)),
+      event: signEvent(config.secret, event),
+      delivered: false,
+    })
+    terminalMatches.set(match.matchId, record)
+    match.status = 'ended'
+    match.plyCount = snap.plyCount
+    match.lastSnap = structuredClone(snap)
+    match.outcome = structuredClone(record.spectator.ended)
+    match.endedPosted = record.delivered
+  }
+
+  async function postStartedEvent(match: MatchRecord) {
+    if (!config.platformUrl || match.startedPosted) return
+    const event: MatchEvent = {
+      kind: 'match_started',
+      matchId: match.matchId,
+      gameId: match.gameId,
+      gameSlug: match.gameSlug,
+      rulesVersion: RIICHI_RULES_VERSION,
+      spectatorUrl: match.spectatorUrl,
       seats: seatList(match),
       occurredAt: new Date().toISOString(),
     }
-    if (kind === 'match_ended' && match.outcome) {
-      event.outcome = match.outcome
-      event.plyCount = match.plyCount
-      event.status = match.outcome.kind === 'cancelled' ? 'abandoned' : 'completed'
-    }
     const signed = signEvent(config.secret, event)
     try {
-      const res = await fetch(`${config.platformUrl.replace(/\/$/, '')}/v1/games/${RIICHI_SLUG}/events`, {
+      const res = await platformFetch(`${config.platformUrl.replace(/\/$/, '')}/v1/games/${RIICHI_SLUG}/events`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${config.secret}`,
@@ -351,23 +451,67 @@ export function createRiichiApp(config: RiichiConfig) {
         },
         body: JSON.stringify(signed),
       })
-      if (res.ok) {
-        if (kind === 'match_started') match.startedPosted = true
-        else match.endedPosted = true
-        return
-      }
-      console.error(`riichi postEvent ${kind} ${match.matchId} failed ${res.status} ${await res.text()}`)
+      if (res.status === 200) match.startedPosted = true
+      else console.error(`riichi postEvent match_started ${match.matchId} failed ${res.status} ${await res.text()}`)
     } catch (err) {
-      console.error(`riichi postEvent ${kind} ${match.matchId}`, err)
+      console.error(`riichi postEvent match_started ${match.matchId}`, err)
     }
+  }
+
+  function scheduleTerminalRetry() {
+    if (!config.platformUrl || terminalRetryTimer !== undefined || terminalStore.pending().length === 0) return
+    terminalRetryTimer = setTimeout(() => {
+      terminalRetryTimer = undefined
+      void retryPendingTerminalEvents()
+    }, terminalRetryMs())
+    terminalRetryTimer.unref?.()
+  }
+
+  async function deliverTerminalEvent(matchId: string) {
+    if (!config.platformUrl || terminalDeliveries.has(matchId)) return
+    const record = terminalStore.get(matchId)
+    if (!record || record.delivered) return
+    terminalDeliveries.add(matchId)
+    try {
+      const res = await platformFetch(`${config.platformUrl.replace(/\/$/, '')}/v1/games/${RIICHI_SLUG}/events`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${config.secret}`,
+          'content-type': 'application/json',
+          'Dsh-Gaming-Protocol': PROTOCOL_VERSION,
+        },
+        body: JSON.stringify(record.event),
+        signal: AbortSignal.timeout(terminalEventTimeoutMs()),
+      })
+      if (res.status === 200) {
+        const delivered = terminalStore.markDelivered(matchId)
+        terminalMatches.set(matchId, delivered)
+        const match = matches.get(matchId)
+        if (match) match.endedPosted = true
+      } else {
+        console.error(`riichi postEvent match_ended ${matchId} failed ${res.status} ${await res.text()}`)
+      }
+    } catch (err) {
+      console.error(`riichi postEvent match_ended ${matchId}`, err)
+    } finally {
+      terminalDeliveries.delete(matchId)
+      scheduleTerminalRetry()
+    }
+  }
+
+  async function retryPendingTerminalEvents() {
+    for (const record of terminalStore.pending()) {
+      await deliverTerminalEvent(record.matchId)
+    }
+    scheduleTerminalRetry()
   }
 
   async function flushEvents(match: MatchRecord) {
     if (match.status === 'playing' || match.status === 'ended') {
-      await postEvent(match, 'match_started')
+      await postStartedEvent(match)
     }
     if (match.status === 'ended') {
-      await postEvent(match, 'match_ended')
+      await deliverTerminalEvent(match.matchId)
     }
   }
 
@@ -399,6 +543,7 @@ export function createRiichiApp(config: RiichiConfig) {
       matchId: body.matchId,
       gameId: body.gameId,
       gameSlug: body.gameSlug,
+      spectatorUrl: specUrl(body.matchId),
       ticketSeats: new Map(body.seats.map((row) => [row.seat, row.playerId])),
       seats: new Map(),
       roster: new Map(),
@@ -422,23 +567,24 @@ export function createRiichiApp(config: RiichiConfig) {
     match.status = 'playing'
     matches.set(match.matchId, match)
     wake(match)
-    await postEvent(match, 'match_started')
+    await postStartedEvent(match)
     return match
   }
 
   async function maybeEnd(match: MatchRecord) {
     if (match.status !== 'ended' || !match.outcome) return
     cancelBotTimer(match)
-    await postEvent(match, 'match_ended')
+    await deliverTerminalEvent(match.matchId)
   }
 
   async function applyMatchAction(match: MatchRecord, role: Role, action: Record<string, unknown>) {
-    const snap = await config.engine.act(match.matchId, enginePlayerOf(role), action)
+    let snap = await config.engine.act(match.matchId, enginePlayerOf(role), action)
+    if (snap.ended) snap = await config.engine.publicSnapshot(match.matchId)
     match.lastError = undefined
     match.lastSnap = snap
     match.plyCount = snap.plyCount
     if (snap.events.length) match.eventsBySeat.set(role, snap.events)
-    applyEngineEnd(match, snap)
+    persistEngineEnd(match, snap)
     wake(match)
     await maybeEnd(match)
   }
@@ -460,7 +606,7 @@ export function createRiichiApp(config: RiichiConfig) {
         const publicSnap = await config.engine.publicSnapshot(match.matchId)
         match.lastSnap = publicSnap
         match.plyCount = publicSnap.plyCount
-        applyEngineEnd(match, publicSnap)
+        persistEngineEnd(match, publicSnap)
         if (publicSnap.ended) {
           await maybeEnd(match)
           return
@@ -577,10 +723,13 @@ export function createRiichiApp(config: RiichiConfig) {
       }
       return c.json({
         matchId: existing.matchId,
-        spectatorUrl: specUrl(existing.matchId),
+        spectatorUrl: existing.spectatorUrl,
         seats: seatList(existing),
         duplicate: true,
       })
+    }
+    if (terminalMatches.has(body.matchId)) {
+      return error(409, 'match_ended', 'match already has a persisted terminal result')
     }
 
     const match = await openMatch({
@@ -591,7 +740,7 @@ export function createRiichiApp(config: RiichiConfig) {
     })
     return c.json({
       matchId: match.matchId,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       seats: seatList(match),
     })
   })
@@ -608,8 +757,12 @@ export function createRiichiApp(config: RiichiConfig) {
     ) {
       return error(400, 'bad_departure', 'departureId, playerId, and a valid reason are required')
     }
-    const match = matches.get(c.req.param('matchId'))
-    if (!match) return error(404, 'no_match', 'unknown match')
+    const matchId = c.req.param('matchId')
+    const match = matches.get(matchId)
+    if (!match) {
+      if (terminalMatches.has(matchId)) return c.json({ ok: true, resolution: 'ended' as const })
+      return error(404, 'no_match', 'unknown match')
+    }
     try {
       return c.json({ ok: true, ...await applyDeparture(match, body.playerId, body.reason!, body.departureId) })
     } catch (err) {
@@ -632,8 +785,12 @@ export function createRiichiApp(config: RiichiConfig) {
     const playerId = body.playerId
     const seat = body.seat
     const resumeDepartureId = body.resumeDepartureId
-    const match = matches.get(c.req.param('matchId'))
-    if (!match) return error(404, 'no_match', 'unknown match')
+    const matchId = c.req.param('matchId')
+    const match = matches.get(matchId)
+    if (!match) {
+      if (terminalMatches.has(matchId)) return error(409, 'match_ended', 'match has ended')
+      return error(404, 'no_match', 'unknown match')
+    }
     try {
       const resumed = await transition(match, () => {
         const failResume = (code: string, message: string): never => {
@@ -698,7 +855,10 @@ export function createRiichiApp(config: RiichiConfig) {
     if (!claims.seat) return error(400, 'bad_seat', 'ticket seat is required')
     const slot = claims.seat
     const match = matches.get(claims.matchId)
-    if (!match) return error(404, 'no_match', 'unknown match')
+    if (!match) {
+      if (terminalMatches.has(claims.matchId)) return error(409, 'match_ended', 'match has ended')
+      return error(404, 'no_match', 'unknown match')
+    }
     const taken = match.ticketSeats.get(slot)
     if (!taken) return error(403, 'not_seated', 'ticket seat is not in this match')
     if (taken !== claims.playerId) return error(409, 'seat_taken', `${slot} is already seated`)
@@ -720,7 +880,7 @@ export function createRiichiApp(config: RiichiConfig) {
       seat: slot,
       role,
       rulesVersion: RIICHI_RULES_VERSION,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       gameBaseUrl: config.publicBaseUrl.replace(/\/$/, ''),
     })
   })
@@ -729,7 +889,10 @@ export function createRiichiApp(config: RiichiConfig) {
     try {
       const claims = loadTicket(c)
       const match = matches.get(claims.matchId)
-      if (!match) return error(404, 'no_match', 'unknown match')
+      if (!match) {
+        if (terminalMatches.has(claims.matchId)) return error(409, 'match_ended', 'match has ended')
+        return error(404, 'no_match', 'unknown match')
+      }
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated in this match')
       assertTicketControl(match, claims)
@@ -744,7 +907,10 @@ export function createRiichiApp(config: RiichiConfig) {
     try {
       const claims = loadTicket(c)
       const match = matches.get(claims.matchId)
-      if (!match) return error(404, 'no_match', 'unknown match')
+      if (!match) {
+        if (terminalMatches.has(claims.matchId)) return error(409, 'match_ended', 'match has ended')
+        return error(404, 'no_match', 'unknown match')
+      }
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated in this match')
       assertTicketControl(match, claims)
@@ -775,7 +941,10 @@ export function createRiichiApp(config: RiichiConfig) {
     try {
       const claims = loadTicket(c)
       const match = matches.get(claims.matchId)
-      if (!match) return error(404, 'no_match', 'unknown match')
+      if (!match) {
+        if (terminalMatches.has(claims.matchId)) return error(409, 'match_ended', 'match has ended')
+        return error(404, 'no_match', 'unknown match')
+      }
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated in this match')
       assertTicketControl(match, claims)
@@ -790,7 +959,10 @@ export function createRiichiApp(config: RiichiConfig) {
     try {
       const claims = loadTicket(c)
       const match = matches.get(claims.matchId)
-      if (!match) return error(404, 'no_match', 'unknown match')
+      if (!match) {
+        if (terminalMatches.has(claims.matchId)) return error(409, 'match_ended', 'match has ended')
+        return error(404, 'no_match', 'unknown match')
+      }
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated in this match')
       assertTicketControl(match, claims)
@@ -828,7 +1000,10 @@ export function createRiichiApp(config: RiichiConfig) {
     try {
       const claims = loadTicket(c)
       const match = matches.get(claims.matchId)
-      if (!match) return error(404, 'no_match', 'unknown match')
+      if (!match) {
+        if (terminalMatches.has(claims.matchId)) return error(409, 'match_ended', 'match has ended')
+        return error(404, 'no_match', 'unknown match')
+      }
       if (!slotOf(match, claims.playerId)) return error(403, 'not_seated', 'player is not seated in this match')
       const action = await c.req.json() as Record<string, unknown>
       const view = await transition(match, async () => {
@@ -847,12 +1022,18 @@ export function createRiichiApp(config: RiichiConfig) {
             status: 400,
             code: 'illegal_action',
             legalActions: snap?.legalActions ?? [],
-            spectatorUrl: specUrl(match.matchId),
+            spectatorUrl: match.spectatorUrl,
           })
         }
         try {
           await applyMatchAction(match, seat, action)
         } catch (err) {
+          if (!(err instanceof EngineError)) {
+            throw Object.assign(err instanceof Error ? err : new Error('match transition failed'), {
+              status: 500,
+              code: 'match_transition_failed',
+            })
+          }
           const code = err instanceof EngineError ? err.code : 'illegal_action'
           const message = err instanceof Error ? err.message : 'illegal_action'
           match.lastError = { code, message }
@@ -863,7 +1044,7 @@ export function createRiichiApp(config: RiichiConfig) {
             status: 400,
             code,
             legalActions,
-            spectatorUrl: specUrl(match.matchId),
+            spectatorUrl: match.spectatorUrl,
           })
         }
         scheduleBot(match)
@@ -887,7 +1068,10 @@ export function createRiichiApp(config: RiichiConfig) {
     try {
       const claims = loadTicket(c)
       const match = matches.get(claims.matchId)
-      if (!match) return error(404, 'no_match', 'unknown match')
+      if (!match) {
+        if (terminalMatches.has(claims.matchId)) return error(409, 'match_ended', 'match has ended')
+        return error(404, 'no_match', 'unknown match')
+      }
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated')
       assertTicketControl(match, claims)
@@ -909,6 +1093,10 @@ export function createRiichiApp(config: RiichiConfig) {
       }
       return c.json(body)
     }
+    const terminal = terminalMatches.get(matchId)
+    if (terminal) {
+      return c.json({ ...structuredClone(terminal.spectator), roster: structuredClone(terminal.roster) })
+    }
     const match = matches.get(matchId)
     if (!match) return error(404, 'no_match', 'unknown match')
     if (match.status !== 'waiting') {
@@ -919,7 +1107,7 @@ export function createRiichiApp(config: RiichiConfig) {
     const body: SpectatorView & { roster?: RosterEntry[] } = {
       matchId: match.matchId,
       status: match.status,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       observation: observationOf(match) as unknown as PlayerView['observation'],
       ended: match.outcome,
       roster: rosterList(match),
@@ -932,10 +1120,17 @@ export function createRiichiApp(config: RiichiConfig) {
     const embed = c.req.query('embed') === '1'
     c.header('Content-Type', 'text/html; charset=utf-8')
     c.header('Content-Security-Policy', "frame-ancestors *")
-    return c.body(renderSpectatorHtml(matchId, specUrl(matchId), config.publicBaseUrl.replace(/\/$/, ''), { embed }))
+    return c.body(renderSpectatorHtml(matchId, spectatorUrlOf(matchId), config.publicBaseUrl.replace(/\/$/, ''), { embed }))
   })
 
-  return { app, manifest, matches }
+  queueMicrotask(() => { void retryPendingTerminalEvents() })
+
+  function stop() {
+    if (terminalRetryTimer !== undefined) clearTimeout(terminalRetryTimer)
+    terminalRetryTimer = undefined
+  }
+
+  return { app, manifest, matches, terminalStore, retryPendingTerminalEvents, stop }
 }
 
 export async function assertPublicSpectatorReachable(publicBaseUrl: string): Promise<void> {

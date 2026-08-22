@@ -56,7 +56,13 @@ export interface EngineOutcomeStanding {
 
 export interface EngineOutcome {
   kind: 'scored'
+  method: string
   standings: EngineOutcomeStanding[]
+  details?: Array<{
+    label: string
+    value: string | number | boolean
+    unit?: string
+  }>
 }
 
 export interface EnginePlyEvent {

@@ -36,6 +36,8 @@ cd ../dsh-gaming-protocol && pnpm install
 cd ../dsh-riichi && pnpm install
 uv run --directory engine pytest
 pnpm test
+pnpm typecheck
+pnpm build
 ```
 
 平台在 `http://127.0.0.1:8787` 时：
@@ -72,10 +74,21 @@ pnpm conformance -- --base-url http://127.0.0.1:8794 --secret dev-riichi-secret 
 | `PLATFORM_URL` | 未设 | 注册 / 心跳 / 战报的平台地址 |
 | `PROBE_BASE_URL` | 未设 | 平台探测围观页时用的 origin |
 | `BOT_ACTION_DELAY_MS` | `500` | 每步代打动作前的延迟；sidecar 出错后也按同一延迟重试 |
+| `DATA_DIR` | `./data` | 终局快照与 match-ended outbox；容器运行时须把此路径挂到持久卷 |
+| `TERMINAL_RETRY_MS` | `5000` | 未获平台 HTTP 200 的终局事件重试间隔 |
+| `TERMINAL_EVENT_TIMEOUT_MS` | `5000` | 单次终局事件投递的超时；超时后仍保留待重试状态 |
 
 启动时会 spawn `uv run python -m dsh_riichi_engine`（本机端口），然后 GET `$PUBLIC_BASE_URL/spectate/probe`，若不是本进程则直接退出。
 
 向平台注册时，若围观或操作说明探测不健康，视为失败。
+
+## 终局持久化
+
+每局结算后，游戏服会先把终局写入 `DATA_DIR/terminal-matches`，再发送签名的 `match_ended`。每个逐局文件保存不可变的最终围观 observation 与 scored outcome、实际发送的完整签名事件，以及投递确认状态。写入使用同目录临时文件、`fsync` 和原子 rename；只有平台返回 HTTP 200 才原子更新确认状态，网络错误或非 200 响应会保留原事件等待重试。
+
+进程启动时会校验持久记录的 HMAC 与完整 outcome，恢复历史 JSON/HTML/embed 围观，并原样重试未确认事件，不重新生成 `occurredAt`、积分或 URL。重启前后必须保持 `GAME_SECRET`、`PUBLIC_BASE_URL` 和持久化的 `DATA_DIR` 稳定。
+
+持久化边界是终局文件成功完成原子 rename：到达该点的终局可跨进程或主机重启恢复；仍在进行的牌局，以及规则结算后但尚未完成该 rename 就中断的牌局，仍依赖内存 sidecar，这个最小存储不会重建它们。
 
 ## 许可证
 

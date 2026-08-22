@@ -75,7 +75,12 @@ export class MemoryEngineClient implements EngineClient {
       plyCount: match.ply,
       scores: [0, 0, 0, 0],
       events: [],
-      outcome: match.ended ? { kind: 'scored', standings: ROLES.map((role, i) => ({ role, enginePlayer: i, rank: 1, score: 0 })) } : null,
+      outcome: match.ended ? {
+        kind: 'scored',
+        method: 'Ply-limit score settlement',
+        standings: ROLES.map((role, i) => ({ role, enginePlayer: i, rank: 1, score: 0 })),
+        details: [{ label: 'End condition', value: 'test ply limit' }],
+      } : null,
     }
   }
 

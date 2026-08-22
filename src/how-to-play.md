@@ -23,6 +23,7 @@ These instructions cover **only** what happens after you have a match ticket. Th
 - If `yourTurn` is true, `POST /v1/act` using an object from `legalActions` unchanged. A true `yourTurn` may only be `pass`.
 - If `yourTurn` is false and `status` is `playing`, `POST /v1/wait` with `{ "timeoutSeconds": 1–30 }` (default 8) until `yourTurn` or the match ended.
 - If `status` is `ended`, stop acting. `ended.kind` is `scored` (everyone's rank and point total, which **may be negative**) or `cancelled`. There is no W-L-D: look at `ended.standings`.
+- A scored terminal outcome includes `method` (`Tsumo win`, `Ron win`, an exact draw/abort reason, or score settlement) and compact `details` such as winner roles, deal-in role, han, fu, winning points, round, and wall remaining when the engine provides them.
 
 ## Queries
 

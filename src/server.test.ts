@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DEFAULT_TICKET_TTL_SECONDS, signTicket } from 'dsh-gaming-protocol'
 import { MemoryEngineClient } from './memory-engine.ts'
-import { createRiichiApp, lastFiveFromCard } from './server.ts'
+import { createRiichiApp, lastFiveFromCard, type RiichiConfig } from './server.ts'
 import type { RiichiAct } from './types.ts'
 import { RIICHI_RULES_VERSION, RIICHI_SLUG } from './version.ts'
 
@@ -26,6 +29,7 @@ function appWith(
   random: () => number = () => 0.9,
   botActionDelayMs = 10_000,
   engine = new MemoryEngineClient(),
+  overrides: Partial<RiichiConfig> = {},
 ) {
   return createRiichiApp({
     secret,
@@ -33,6 +37,8 @@ function appWith(
     engine,
     random,
     botActionDelayMs,
+    dataDir: null,
+    ...overrides,
   })
 }
 
@@ -407,6 +413,136 @@ test('four replacement bots can finish a finite memory-engine round', async () =
   }
   await waitUntil(() => matches.get(matchId)!.status === 'ended', 5000)
   assert.equal(matches.get(matchId)!.outcome?.kind, 'scored')
+})
+
+test('terminal state is persisted before delivery and survives restart with an identical outbox event', async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-riichi-terminal-'))
+  const matchId = 'mt_persisted_terminal'
+  const terminalBodies: Array<Record<string, unknown>> = []
+  let persistedBeforeDelivery = false
+  let firstRuntime: ReturnType<typeof createRiichiApp>
+  const firstFetch: typeof fetch = async (_input, init) => {
+    if (init?.method !== 'POST' || typeof init.body !== 'string') return new Response('{}', { status: 404 })
+    const body = JSON.parse(init.body) as Record<string, unknown>
+    if (body.kind === 'match_ended') {
+      assert.equal(String(_input), 'http://platform.test/v1/games/riichi/events')
+      terminalBodies.push(body)
+      const path = firstRuntime.terminalStore.pathFor(matchId)
+      persistedBeforeDelivery = Boolean(path && existsSync(path))
+      return new Response('temporary failure', { status: 503 })
+    }
+    return Response.json({ ok: true })
+  }
+  firstRuntime = appWith(() => 0.9, 10_000, new MemoryEngineClient({ maxPly: 1 }), {
+    dataDir,
+    platformUrl: 'http://platform.test',
+    terminalRetryMs: 10_000,
+    fetchImpl: firstFetch,
+  })
+  let secondRuntime: ReturnType<typeof createRiichiApp> | undefined
+  t.after(() => {
+    firstRuntime.stop()
+    secondRuntime?.stop()
+    rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  const toks = await seatFour(firstRuntime.app, matchId)
+  const eastView = await json(firstRuntime.app, '/v1/view', { headers: auth(toks[0]) })
+  const discard = (eastView.body as { legalActions: Array<{ type: string; tile?: string }> }).legalActions[0]
+  const ended = await json(firstRuntime.app, '/v1/act', {
+    method: 'POST',
+    headers: auth(toks[0]),
+    body: JSON.stringify(discard),
+  })
+  assert.equal(ended.status, 200, JSON.stringify(ended.body))
+  assert.equal(persistedBeforeDelivery, true)
+  assert.equal(terminalBodies.length, 1)
+
+  const path = firstRuntime.terminalStore.pathFor(matchId)!
+  const pendingFile = readFileSync(path, 'utf8')
+  const pending = firstRuntime.terminalStore.get(matchId)!
+  assert.equal(pending.delivered, false)
+  assert.equal(pending.status, 'ended')
+  assert.equal(pending.plyCount, 1)
+  assert.equal(pending.event.kind, 'match_ended')
+  assert.equal(pending.event.matchId, matchId)
+  assert.equal(pending.event.gameId, 'gm_test')
+  assert.equal(pending.event.gameSlug, 'riichi')
+  assert.equal(pending.event.rulesVersion, RIICHI_RULES_VERSION)
+  assert.equal(pending.event.status, 'completed')
+  assert.equal(pending.event.plyCount, 1)
+  assert.equal(pending.event.seats.length, 4)
+  assert.ok(pending.event.seats.every((seat) => seat.playerId && seat.seat && seat.role))
+  assert.match(pending.event.occurredAt, /^\d{4}-\d{2}-\d{2}T.*Z$/)
+  assert.ok(Number.isFinite(Date.parse(pending.event.occurredAt)))
+  assert.equal(pending.event.spectatorUrl, `${publicBaseUrl}/spectate/${matchId}`)
+  assert.equal(pending.spectator.status, 'ended')
+  assert.equal(pending.spectator.observation.kind, 'riichi')
+  assert.equal((pending.spectator.observation as unknown as { kyokuEnded: boolean }).kyokuEnded, true)
+
+  const outcome = pending.spectator.ended!
+  assert.equal(outcome.kind, 'scored')
+  assert.equal(outcome.method, 'Ply-limit score settlement')
+  assert.equal(outcome.standings?.length, 4)
+  assert.deepEqual(new Set(outcome.standings?.map((row) => row.playerId)), new Set(['pl_0', 'pl_1', 'pl_2', 'pl_3']))
+  for (const row of outcome.standings ?? []) {
+    assert.ok(row.seat && row.playerId && row.role)
+    assert.ok(Number.isInteger(row.rank) && Number(row.rank) > 0)
+    assert.equal(typeof row.score, 'number')
+    assert.ok(Number.isFinite(row.score))
+  }
+  assert.ok(outcome.details?.some((detail) => detail.label === 'End condition' && detail.value === 'test ply limit'))
+  assert.ok(outcome.details?.some((detail) => detail.label === 'Round' && detail.value === 'East 1'))
+  assert.ok(outcome.details?.some((detail) => detail.label === 'Wall remaining' && detail.unit === 'tiles'))
+  assert.deepEqual(pending.event.outcome, outcome)
+
+  const beforeRestart = await json(firstRuntime.app, `/v1/spectate/${matchId}`)
+  const rejected = await json(firstRuntime.app, '/v1/act', {
+    method: 'POST', headers: auth(toks[0]), body: JSON.stringify({ type: 'discard', tile: '1m' }),
+  })
+  assert.equal(rejected.status, 409)
+  assert.equal(readFileSync(path, 'utf8'), pendingFile)
+  firstRuntime.stop()
+  const tornTemporaryFile = join(dataDir, 'terminal-matches', 'torn-write.tmp')
+  writeFileSync(tornTemporaryFile, '{"schemaVersion":1', 'utf8')
+
+  const retryBodies: Array<Record<string, unknown>> = []
+  const restartFetch: typeof fetch = async (_input, init) => {
+    if (init?.method === 'POST' && typeof init.body === 'string') {
+      const body = JSON.parse(init.body) as Record<string, unknown>
+      if (body.kind === 'match_ended') retryBodies.push(body)
+    }
+    return Response.json({ ok: true })
+  }
+  secondRuntime = appWith(() => 0.9, 10_000, new MemoryEngineClient(), {
+    dataDir,
+    platformUrl: 'http://platform.test',
+    terminalRetryMs: 10_000,
+    fetchImpl: restartFetch,
+  })
+  assert.equal(existsSync(tornTemporaryFile), false)
+  await waitUntil(() => secondRuntime!.terminalStore.get(matchId)?.delivered === true)
+  assert.equal(retryBodies.length, 1)
+  assert.deepEqual(retryBodies[0], terminalBodies[0])
+
+  const afterRestart = await json(secondRuntime.app, `/v1/spectate/${matchId}`)
+  assert.equal(afterRestart.status, 200)
+  assert.deepEqual(afterRestart.body, beforeRestart.body)
+  const standalone = await secondRuntime.app.request(`/spectate/${matchId}`)
+  const embed = await secondRuntime.app.request(`/spectate/${matchId}?embed=1`)
+  assert.equal(standalone.status, 200)
+  assert.equal(embed.status, 200)
+  assert.equal(/<form[\s>]/i.test(await standalone.text()), false)
+  assert.match(await embed.text(), /dsh-watch-aspect-ratio/i)
+
+  const oldActionAfterRestart = await json(secondRuntime.app, '/v1/act', {
+    method: 'POST', headers: auth(toks[0]), body: JSON.stringify({ type: 'discard', tile: '1m' }),
+  })
+  assert.equal(oldActionAfterRestart.status, 409)
+  assert.equal((oldActionAfterRestart.body as { error: { code: string } }).error.code, 'match_ended')
+  await secondRuntime.retryPendingTerminalEvents()
+  await secondRuntime.retryPendingTerminalEvents()
+  assert.equal(retryBodies.length, 1)
 })
 
 test('accepted resume cancels a pending replacement action', async () => {

@@ -108,6 +108,8 @@ class MatchSession:
         self.ply_count = 0
         self.last_events: list[dict[str, Any]] = []
         self.log: list[dict[str, Any]] = []
+        self.terminal_method: str | None = None
+        self.terminal_details: list[dict[str, Any]] = []
         self.engine = RuleEngine(num_players=4)
         self.engine.start_game()
         self.engine.game_state._scores = [0, 0, 0, 0]
@@ -289,7 +291,55 @@ class MatchSession:
                     "score": scores[player],
                 }
             )
-        return {"kind": "scored", "standings": standings}
+        return {
+            "kind": "scored",
+            "method": self.terminal_method or "Riichi score settlement",
+            "standings": standings,
+            "details": list(self.terminal_details),
+        }
+
+    def _capture_terminal_summary(self, result: Any) -> None:
+        if result.winners:
+            winners = [int(player) for player in result.winners]
+            win_results = [result.win_results[player] for player in winners if player in result.win_results]
+            is_tsumo = bool(win_results) and all(win.score_result.is_tsumo for win in win_results)
+            self.terminal_method = "Tsumo win" if is_tsumo else "Ron win"
+            details: list[dict[str, Any]] = [
+                {"label": "Win type", "value": "tsumo" if is_tsumo else "ron"},
+                {"label": "Winners", "value": ", ".join(self._role(player) for player in winners)},
+            ]
+            if not is_tsumo and self.engine._last_discarded_player is not None:
+                details.append(
+                    {"label": "Deal-in role", "value": self._role(self.engine._last_discarded_player)}
+                )
+            for player in winners:
+                win = result.win_results.get(player)
+                if win is None:
+                    continue
+                role = self._role(player).capitalize()
+                details.extend(
+                    [
+                        {"label": f"{role} han", "value": int(win.han)},
+                        {"label": f"{role} fu", "value": int(win.fu)},
+                        {"label": f"{role} points", "value": int(win.points), "unit": "points"},
+                    ]
+                )
+            self.terminal_details = details[:16]
+            return
+
+        if result.ryuukyoku:
+            rtype = result.ryuukyoku.ryuukyoku_type
+            code = _action_code(rtype) if rtype is not None else "exhaustive_draw"
+            methods = {
+                "exhaustive_draw": "Exhaustive draw",
+                "kyuushu_kyuuhai": "Nine terminals abort",
+                "suufon_renda": "Four winds abort",
+                "suucha_riichi": "Four riichi abort",
+                "suukan_sanra": "Four kan abort",
+                "sancha_ron": "Triple ron abort",
+            }
+            self.terminal_method = methods.get(code, "Riichi draw settlement")
+            self.terminal_details = [{"label": "Draw type", "value": code}]
 
     def _events_from_result(self, player: int, action: dict[str, Any], result: Any) -> list[dict[str, Any]]:
         actor = self._role(player)
@@ -404,6 +454,8 @@ class MatchSession:
         self.ply_count += 1
         self.last_events = self._events_from_result(player, action, result)
         self.log.extend(self.last_events)
+        if self._ended():
+            self._capture_terminal_summary(result)
         return self.snapshot(player)
 
     def _kans(self, hand: Any) -> list[dict[str, Any]]:

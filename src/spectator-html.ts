@@ -28,9 +28,10 @@ function spectatorScript(matchId: string, gameBaseUrl: string): string {
     function endedText(ended) {
       if (!ended) return '';
       if (ended.kind === 'scored') {
-        return (ended.standings || []).map(function (s) {
+        const scores = (ended.standings || []).map(function (s) {
           return windWord(s.role || s.seat) + ':' + s.score;
         }).join(' ') || '终局';
+        return (ended.method ? ended.method + ' · ' : '') + scores;
       }
       if (ended.kind === 'winner') return '1st ' + windWord(ended.winnerSeat || ended.winnerPlayerId);
       if (ended.kind === 'draw') return 'draw';

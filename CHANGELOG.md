@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Completed kyoku state is now durably written before platform delivery. Historical spectator JSON/HTML/embed views survive restart, and the exact signed `match_ended` event is retried from a file outbox until HTTP 200. Riichi terminal outcomes include a settlement method, complete four-player standings, and display-safe win/draw details.
 - Spectator tiles now use the public-domain FluffyStuff SVG set, including honors, red fives, and tile backs. The watch UI gives wall count and dora indicators a clearer responsive layout.
 - Manifest `scoring.kind` is `score`. Completed matches report `ended.kind: scored` with standings (points may be negative), not W-L-D.
 - Protocol 0.3 recovery: platform-delivered departures are idempotent and install a deterministic replacement bot. The original player can atomically resume the same wind with a new control-generation ticket; stale tickets are rejected across all private endpoints and long polls. Direct game-server leave is no longer advertised or accepted. `BOT_ACTION_DELAY_MS` controls the default 500 ms replacement pace.
