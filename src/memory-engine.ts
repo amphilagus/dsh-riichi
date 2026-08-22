@@ -19,6 +19,8 @@ interface MemMatch {
 export class MemoryEngineClient implements EngineClient {
   private readonly matches = new Map<string, MemMatch>()
 
+  constructor(private readonly options: { maxPly?: number } = {}) {}
+
   private get(matchId: string): MemMatch {
     const match = this.matches.get(matchId)
     if (!match) throw new EngineError('no_match', 'unknown match')
@@ -42,11 +44,18 @@ export class MemoryEngineClient implements EngineClient {
     const last = match.discards[0][match.discards[0].length - 1]
     return {
       ...base,
-      wallRemaining: 69 - match.ply,
+      wallRemaining: Math.max(0, 69 - match.ply),
       players,
       lastAction: last ? { type: 'discard', tile: last, role: 'east' as Role } : null,
       waitingOn: match.waiting.map((p) => ROLES[p]),
       kyokuEnded: match.ended,
+    }
+  }
+
+  private finishIfNeeded(match: MemMatch) {
+    if (this.options.maxPly !== undefined && match.ply >= this.options.maxPly) {
+      match.ended = true
+      match.waiting = []
     }
   }
 
@@ -107,6 +116,7 @@ export class MemoryEngineClient implements EngineClient {
         text: `${ROLES[player]} passed`,
         data: {},
       })
+      this.finishIfNeeded(match)
       return this.snap(matchId, player)
     }
     if (type !== 'discard') {
@@ -124,6 +134,7 @@ export class MemoryEngineClient implements EngineClient {
       text: `${ROLES[player]} discarded ${tile}`,
       data: { tile },
     })
+    this.finishIfNeeded(match)
     return this.snap(matchId, player)
   }
 

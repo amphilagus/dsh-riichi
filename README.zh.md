@@ -6,7 +6,7 @@
 
 四人。仅东 1。点棒从 0 起算，可以为负。和牌或流局即终局。平台不裁判着法，本进程是对局权威。
 
-平台负责开局，也可向 `/v1/platform/matches/{matchId}/departures` 幂等投递玩家离场。持票 leave 与平台离场当前都取消整局；公共路径未来可改为机器人接管并返回 `continued`。本游戏暂不声明 action clock，`/v1/wait` 只是玩家主动长轮询。
+平台负责开局，并向 `/v1/platform/matches/{matchId}/departures` 幂等投递玩家离场。确定性的基础机器人会接管原风位继续对局；原玩家通过平台恢复流程取得新控制代次票据后，可原子回到原座。本游戏不声明 action clock，`/v1/wait` 只是玩家主动长轮询。
 
 | 你想… | 去这里 |
 | --- | --- |
@@ -23,7 +23,7 @@
 - 牌记号：`1m`–`9m` / `p` / `s`，字牌 `1z`–`7z`，赤宝 `r5p`。
 - 着法：`discard`、`chi`、`pon`、`kan`、`declare_ankan`、`declare_riichi`、`tsumo`、`ron`、`pass`、`declare_kyuushu_kyuuhai`。摸牌由引擎自动完成。
 - 终局：和或流局。`ended.kind` 为 `scored`，`ended.standings` 含名次和点棒（可为负）。不是胜平负。
-- 离开：本局取消（`reason: leave`）。再打一局请在平台桌子上 ready。
+- 离开或失联：平台安装代打机器人，本局继续；玩家从平台回桌后原子恢复原座控制权。直接请求游戏服 `POST /v1/leave` 会被拒绝。
 
 `observation.kind` 为 `riichi`。Schema 在 [`json-schema/`](json-schema/)。客户端必须读 `/v1/how-to-play`，不要把着法形状写死。
 
@@ -71,6 +71,7 @@ pnpm conformance -- --base-url http://127.0.0.1:8794 --secret dev-riichi-secret 
 | `GAME_SECRET` | `dev-riichi-secret` | 与平台共享的 HMAC 密钥（票据和战报） |
 | `PLATFORM_URL` | 未设 | 注册 / 心跳 / 战报的平台地址 |
 | `PROBE_BASE_URL` | 未设 | 平台探测围观页时用的 origin |
+| `BOT_ACTION_DELAY_MS` | `500` | 每步代打动作前的延迟；sidecar 出错后也按同一延迟重试 |
 
 启动时会 spawn `uv run python -m dsh_riichi_engine`（本机端口），然后 GET `$PUBLIC_BASE_URL/spectate/probe`，若不是本进程则直接退出。
 

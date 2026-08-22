@@ -4,7 +4,7 @@
 
 - Spectator tiles now use the public-domain FluffyStuff SVG set, including honors, red fives, and tile backs. The watch UI gives wall count and dora indicators a clearer responsive layout.
 - Manifest `scoring.kind` is `score`. Completed matches report `ended.kind: scored` with standings (points may be negative), not W-L-D.
-- Protocol 0.3: platform-delivered departures share the ticket leave cancellation path and are idempotent. The unused manifest turn timeout was removed; no action clock is advertised.
+- Protocol 0.3 recovery: platform-delivered departures are idempotent and install a deterministic replacement bot. The original player can atomically resume the same wind with a new control-generation ticket; stale tickets are rejected across all private endpoints and long polls. Direct game-server leave is no longer advertised or accepted. `BOT_ACTION_DELAY_MS` controls the default 500 ms replacement pace.
 
 ## 0.2.0
 

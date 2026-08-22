@@ -22,7 +22,7 @@ async function json(path: string, init?: RequestInit) {
   return { status: res.status, body, contentType: res.headers.get('content-type') ?? '', res }
 }
 
-function ticket(seat: string, matchId: string, playerId: string) {
+function ticket(seat: string, matchId: string, playerId: string, resumeDepartureId?: string) {
   return signTicket(secret, {
     iss: 'conformance',
     playerId,
@@ -31,6 +31,7 @@ function ticket(seat: string, matchId: string, playerId: string) {
     gameSlug: RIICHI_SLUG,
     seat,
     exp: Math.floor(Date.now() / 1000) + DEFAULT_TICKET_TTL_SECONDS,
+    ...(resumeDepartureId ? { resumeDepartureId } : {}),
   })
 }
 
@@ -55,6 +56,7 @@ const manifest = meta.body as {
   minPlayers?: number
   maxPlayers?: number
   watchSurface?: { aspectRatio?: string; fit?: string }
+  capabilities?: string[]
 }
 expect(manifest.slug === RIICHI_SLUG, 'meta slug')
 expect(manifest.rulesVersion === 'riichi-kyoku-0.1', 'meta rulesVersion')
@@ -62,6 +64,7 @@ expect(manifest.minPlayers === 4 && manifest.maxPlayers === 4, 'four players')
 expect(typeof manifest.spectatorUrlTemplate === 'string' && manifest.spectatorUrlTemplate.includes('{matchId}'), 'spectator template')
 expect(manifest.watchSurface?.fit === 'contain', 'watchSurface.fit')
 expect(manifest.watchSurface?.aspectRatio === '16 / 9', 'watchSurface.aspectRatio')
+expect(manifest.capabilities?.includes('leave') === false, 'meta must not advertise direct leave')
 expect((manifest as { scoring?: { kind?: string } }).scoring?.kind === 'score', 'scoring score')
 
 const how = await json('/v1/how-to-play')
@@ -126,6 +129,50 @@ expect(spectatorUrl.includes(matchId), 'session spectatorUrl contains matchId')
 
 const liveHtml = await fetch(spectatorUrl, { headers: { accept: 'text/html' } })
 expect(liveHtml.status === 200, `live spectator ${liveHtml.status}`)
+
+const recoveryDepartureId = `dep_conf_${Date.now()}`
+const departed = await json(`/v1/platform/matches/${matchId}/departures`, {
+  method: 'POST',
+  headers: { authorization: `Bearer ${secret}` },
+  body: JSON.stringify({
+    departureId: recoveryDepartureId,
+    playerId: 'pl_0',
+    reason: 'agent_unresponsive',
+  }),
+})
+expect(departed.status === 200, `departure ${departed.status} ${JSON.stringify(departed.body)}`)
+expect((departed.body as { resolution?: string }).resolution === 'continued', 'departure continues with replacement')
+const revoked = await json('/v1/view', { headers: { authorization: `Bearer ${toks[0]}` } })
+expect(revoked.status === 409, `opening ticket must be revoked, got ${revoked.status}`)
+expect((revoked.body as { error?: { code?: string } }).error?.code === 'control_not_owned', 'opening ticket control_not_owned')
+
+const staleResume = await json(`/v1/platform/matches/${matchId}/resume`, {
+  method: 'POST',
+  headers: { authorization: `Bearer ${secret}` },
+  body: JSON.stringify({ playerId: 'pl_0', seat: '1', resumeDepartureId: `${recoveryDepartureId}_stale` }),
+})
+expect(staleResume.status === 409, `stale resume must 409, got ${staleResume.status}`)
+expect((staleResume.body as { error?: { code?: string } }).error?.code === 'stale_resume_generation', 'stale resume generation code')
+
+const resumed = await json(`/v1/platform/matches/${matchId}/resume`, {
+  method: 'POST',
+  headers: { authorization: `Bearer ${secret}` },
+  body: JSON.stringify({ playerId: 'pl_0', seat: '1', resumeDepartureId: recoveryDepartureId }),
+})
+expect(resumed.status === 200, `resume ${resumed.status} ${JSON.stringify(resumed.body)}`)
+const duplicateResume = await json(`/v1/platform/matches/${matchId}/resume`, {
+  method: 'POST',
+  headers: { authorization: `Bearer ${secret}` },
+  body: JSON.stringify({ playerId: 'pl_0', seat: '1', resumeDepartureId: recoveryDepartureId }),
+})
+expect(duplicateResume.status === 200 && (duplicateResume.body as { duplicate?: boolean }).duplicate === true, 'resume is idempotent')
+toks[0] = ticket('1', matchId, 'pl_0', recoveryDepartureId)
+const restoredSession = await json('/v1/session', { method: 'POST', body: JSON.stringify({ ticket: toks[0] }) })
+expect(restoredSession.status === 200, `restored session ${restoredSession.status}`)
+const oldAfterResume = await json('/v1/view', {
+  headers: { authorization: `Bearer ${ticket('1', matchId, 'pl_0')}` },
+})
+expect(oldAfterResume.status === 409, `opening ticket remains revoked after resume, got ${oldAfterResume.status}`)
 
 const playing = await json('/v1/view', { headers: { authorization: `Bearer ${toks[0]}` } })
 expect((playing.body as { status?: string }).status === 'playing', 'session joins already-playing')

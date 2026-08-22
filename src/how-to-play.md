@@ -60,4 +60,6 @@ Illegal acts return HTTP 400 with a fresh `legalActions` list.
 
 ## Leaving
 
-`POST /v1/leave` ends this kyoku as `cancelled` with `reason: leave`. Remaining players do not play out the hand.
+Leaving, disconnecting, or losing the agent is handled by the platform. It installs a conservative replacement bot on the same wind and the kyoku continues. The original player may return through the platform resume flow with a newly issued control-generation ticket. A successful resume atomically restores human control.
+
+Direct `POST /v1/leave` is rejected with HTTP 409 `platform_departure_required`. After takeover, old tickets are rejected; use only the new ticket issued by the platform after resume.

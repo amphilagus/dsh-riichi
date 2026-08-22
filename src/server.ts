@@ -18,10 +18,12 @@ import {
   type MatchStanding,
   type PlayerRecord,
   type PlatformDepartureRequest,
+  type PlatformResumeRequest,
   type PlayerView,
   type SpectatorView,
   type UntaggedViewEvent,
 } from 'dsh-gaming-protocol'
+import { chooseBotAction } from './bot.ts'
 import { EngineError, type EngineClient } from './engine-client.ts'
 import { riichiHowToPlay } from './how-to-play.ts'
 import { RIICHI_WATCH_SURFACE, renderSpectatorHtml } from './spectator-html.ts'
@@ -37,6 +39,8 @@ export interface RiichiConfig {
   /** Return a value in [0, 1). Used to shuffle winds. Defaults to Math.random. */
   random?: () => number
   seed?: number
+  /** Delay between replacement actions. Defaults to 500ms; tests may use 0. */
+  botActionDelayMs?: number
 }
 
 export type LastFiveResult = LastFiveMark
@@ -67,8 +71,21 @@ interface MatchRecord {
   eventsBySeat: Map<string, EnginePlyEvent[]>
   lastSnap?: EngineSnapshot
   plyCount: number
-  departureIds: Set<string>
+  departureResults: Map<string, {
+    playerId: string
+    reason: string
+    resolution: 'continued' | 'ended'
+  }>
+  controls: Map<string, {
+    state: 'human' | 'bot'
+    activeDepartureId?: string
+    acceptedResumeDepartureId?: string
+  }>
+  transitionTail: Promise<void>
+  botTimer?: ReturnType<typeof setTimeout>
 }
+
+type TicketClaims = ReturnType<typeof verifyTicket> & { resumeDepartureId?: string }
 
 function bearer(header: string | undefined): string | undefined {
   if (!header) return undefined
@@ -104,7 +121,7 @@ export function buildManifest(config: RiichiConfig): GameManifest {
     baseUrl,
     spectatorUrlTemplate: `${baseUrl}/spectate/{matchId}`,
     watchSurface: RIICHI_WATCH_SURFACE,
-    capabilities: ['view', 'wait', 'act', 'leave', 'spectate', 'query'],
+    capabilities: ['view', 'wait', 'act', 'spectate', 'query'],
     scoring: POINTS_SCORING,
   }
 }
@@ -126,6 +143,23 @@ export function createRiichiApp(config: RiichiConfig) {
     for (const w of waiters) w()
   }
 
+  function transition<T>(match: MatchRecord, operation: () => Promise<T> | T): Promise<T> {
+    const run = match.transitionTail.then(operation, operation)
+    match.transitionTail = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  function cancelBotTimer(match: MatchRecord) {
+    if (match.botTimer === undefined) return
+    clearTimeout(match.botTimer)
+    match.botTimer = undefined
+  }
+
+  function botDelayMs() {
+    const configured = config.botActionDelayMs ?? 500
+    return Number.isFinite(configured) ? Math.max(0, Math.floor(configured)) : 500
+  }
+
   function seatOf(match: MatchRecord, playerId: string): Role | undefined {
     for (const [seat, id] of match.seats) {
       if (id === playerId) return seat
@@ -138,6 +172,32 @@ export function createRiichiApp(config: RiichiConfig) {
       if (id === playerId) return slot
     }
     return undefined
+  }
+
+  function assertTicketControl(match: MatchRecord, claims: TicketClaims) {
+    const control = match.controls.get(claims.playerId)
+    if (!control) {
+      throw Object.assign(new Error('player is not seated in this match'), { status: 403, code: 'not_seated' })
+    }
+    if (control.state === 'bot') {
+      if (claims.resumeDepartureId && claims.resumeDepartureId !== control.activeDepartureId) {
+        throw Object.assign(new Error('resume ticket belongs to an older control generation'), {
+          status: 409,
+          code: 'stale_resume_generation',
+        })
+      }
+      throw Object.assign(new Error('seat is currently controlled by a replacement'), {
+        status: 409,
+        code: 'control_not_owned',
+      })
+    }
+    const accepted = control.acceptedResumeDepartureId
+    if (accepted === undefined && claims.resumeDepartureId === undefined) return
+    if (accepted !== undefined && claims.resumeDepartureId === accepted) return
+    throw Object.assign(
+      new Error(claims.resumeDepartureId ? 'resume ticket belongs to an older control generation' : 'ticket no longer owns this seat'),
+      { status: 409, code: claims.resumeDepartureId ? 'stale_resume_generation' : 'control_not_owned' },
+    )
   }
 
   function enginePlayerOf(role: Role): number {
@@ -200,7 +260,7 @@ export function createRiichiApp(config: RiichiConfig) {
       yourTurn,
       spectatorUrl: specUrl(match.matchId),
       legalActions: yourTurn && snap ? snap.legalActions : [],
-      observation: observationOf(match, role) as PlayerView['observation'],
+      observation: observationOf(match, role) as unknown as PlayerView['observation'],
       lastActionResult: match.lastError
         ? { ok: false, code: match.lastError.code, message: match.lastError.message }
         : { ok: true },
@@ -348,7 +408,9 @@ export function createRiichiApp(config: RiichiConfig) {
       endedPosted: false,
       eventsBySeat: new Map(),
       plyCount: 0,
-      departureIds: new Set(),
+      departureResults: new Map(),
+      controls: new Map(body.seats.map((row) => [row.playerId, { state: 'human' as const }])),
+      transitionTail: Promise.resolve(),
     }
     assignWinds(match)
     const snap = await config.engine.create(match.matchId, config.seed)
@@ -366,29 +428,89 @@ export function createRiichiApp(config: RiichiConfig) {
 
   async function maybeEnd(match: MatchRecord) {
     if (match.status !== 'ended' || !match.outcome) return
+    cancelBotTimer(match)
     await postEvent(match, 'match_ended')
+  }
+
+  async function applyMatchAction(match: MatchRecord, role: Role, action: Record<string, unknown>) {
+    const snap = await config.engine.act(match.matchId, enginePlayerOf(role), action)
+    match.lastError = undefined
+    match.lastSnap = snap
+    match.plyCount = snap.plyCount
+    if (snap.events.length) match.eventsBySeat.set(role, snap.events)
+    applyEngineEnd(match, snap)
+    wake(match)
+    await maybeEnd(match)
+  }
+
+  function nextBotRole(match: MatchRecord, snap: EngineSnapshot | undefined = match.lastSnap): Role | undefined {
+    for (const role of snap?.observation.waitingOn ?? []) {
+      const playerId = match.seats.get(role)
+      if (playerId && match.controls.get(playerId)?.state === 'bot') return role
+    }
+    return undefined
+  }
+
+  function scheduleBot(match: MatchRecord) {
+    if (match.status !== 'playing' || match.botTimer !== undefined || !nextBotRole(match)) return
+    match.botTimer = setTimeout(() => {
+      match.botTimer = undefined
+      void transition(match, async () => {
+        if (match.status !== 'playing') return
+        const publicSnap = await config.engine.publicSnapshot(match.matchId)
+        match.lastSnap = publicSnap
+        match.plyCount = publicSnap.plyCount
+        applyEngineEnd(match, publicSnap)
+        if (publicSnap.ended) {
+          await maybeEnd(match)
+          return
+        }
+        const role = nextBotRole(match, publicSnap)
+        if (!role) return
+        const playerSnap = await config.engine.playerSnapshot(match.matchId, enginePlayerOf(role))
+        match.lastSnap = playerSnap
+        match.plyCount = playerSnap.plyCount
+        const action = chooseBotAction(playerSnap, role)
+        if (!action) return
+        await applyMatchAction(match, role, action as unknown as Record<string, unknown>)
+        scheduleBot(match)
+      }).catch((err) => {
+        console.error(`riichi bot action ${match.matchId}`, err)
+        scheduleBot(match)
+      })
+    }, botDelayMs())
+    match.botTimer.unref?.()
   }
 
   async function applyDeparture(
     match: MatchRecord,
     playerId: string,
     reason: string,
-    departureId?: string,
+    departureId: string,
   ): Promise<{ duplicate?: boolean; resolution: DepartureResolution }> {
-    if (departureId && match.departureIds.has(departureId)) {
-      return { duplicate: true, resolution: 'already_resolved' }
-    }
-    if (!slotOf(match, playerId)) {
-      throw Object.assign(new Error('player is not seated'), { status: 404, code: 'not_seated' })
-    }
-    if (departureId) match.departureIds.add(departureId)
-    if (match.status === 'ended') return { resolution: 'already_resolved' }
-    match.status = 'ended'
-    match.outcome = { kind: 'cancelled', reason }
-    wake(match)
-    await maybeEnd(match)
-    void config.engine.destroy(match.matchId).catch(() => undefined)
-    return { resolution: 'ended' }
+    return transition(match, async () => {
+      const previous = match.departureResults.get(departureId)
+      if (previous) {
+        if (previous.playerId !== playerId || previous.reason !== reason) {
+          throw Object.assign(new Error('departureId was already used with a different request'), {
+            status: 409,
+            code: 'departure_id_conflict',
+          })
+        }
+        return { duplicate: true, resolution: previous.resolution }
+      }
+      if (!slotOf(match, playerId)) {
+        throw Object.assign(new Error('player is not seated'), { status: 404, code: 'not_seated' })
+      }
+      const resolution = match.status === 'ended' ? 'ended' : 'continued'
+      if (resolution === 'continued') {
+        match.controls.set(playerId, { state: 'bot', activeDepartureId: departureId })
+        wake(match)
+        scheduleBot(match)
+      }
+      match.departureResults.set(departureId, { playerId, reason, resolution })
+      return { resolution }
+    })
   }
 
   function loadTicket(c: { req: { header: (name: string) => string | undefined } }) {
@@ -499,6 +621,70 @@ export function createRiichiApp(config: RiichiConfig) {
     }
   })
 
+  app.post('/v1/platform/matches/:matchId/resume', async (c) => {
+    if (bearer(c.req.header('authorization')) !== config.secret) {
+      return error(401, 'unauthorized', 'registration secret required')
+    }
+    const body = await c.req.json().catch(() => ({})) as Partial<PlatformResumeRequest>
+    if (!body.playerId || !body.seat || !body.resumeDepartureId) {
+      return error(400, 'bad_resume', 'playerId, seat, and resumeDepartureId are required')
+    }
+    const playerId = body.playerId
+    const seat = body.seat
+    const resumeDepartureId = body.resumeDepartureId
+    const match = matches.get(c.req.param('matchId'))
+    if (!match) return error(404, 'no_match', 'unknown match')
+    try {
+      const resumed = await transition(match, () => {
+        const failResume = (code: string, message: string): never => {
+          throw Object.assign(new Error(message), { status: 409, code })
+        }
+        if (match.status === 'ended') failResume('match_ended', 'match has ended')
+        if (match.ticketSeats.get(seat) !== playerId) {
+          failResume('resume_identity_mismatch', 'player and seat do not match the opening roster')
+        }
+        const control = match.controls.get(playerId)
+        if (!control) {
+          throw Object.assign(new Error('player is not in the opening roster'), {
+            status: 409,
+            code: 'resume_identity_mismatch',
+          })
+        }
+        if (control.state === 'human' && control.acceptedResumeDepartureId === resumeDepartureId) {
+          return {
+            ok: true as const,
+            duplicate: true,
+            controlState: 'human' as const,
+            resumeDepartureId,
+          }
+        }
+        if (control.state !== 'bot') failResume('match_not_resumable', 'seat is not bot-controlled')
+        if (control.activeDepartureId !== resumeDepartureId) {
+          failResume('stale_resume_generation', 'departure generation is not current')
+        }
+        cancelBotTimer(match)
+        match.controls.set(playerId, {
+          state: 'human',
+          acceptedResumeDepartureId: resumeDepartureId,
+        })
+        wake(match)
+        scheduleBot(match)
+        return {
+          ok: true as const,
+          controlState: 'human' as const,
+          resumeDepartureId,
+        }
+      })
+      return c.json(resumed)
+    } catch (err) {
+      return error(
+        (err as { status?: number }).status ?? 409,
+        (err as { code?: string }).code ?? 'bad_resume',
+        err instanceof Error ? err.message : 'bad resume',
+      )
+    }
+  })
+
   app.post('/v1/session', async (c) => {
     const body = await c.req.json().catch(() => ({})) as { ticket?: string }
     if (!body.ticket) return error(400, 'missing_ticket', 'ticket is required')
@@ -513,10 +699,19 @@ export function createRiichiApp(config: RiichiConfig) {
     const slot = claims.seat
     const match = matches.get(claims.matchId)
     if (!match) return error(404, 'no_match', 'unknown match')
-    if (match.status === 'ended') return error(409, 'match_ended', 'match has ended')
     const taken = match.ticketSeats.get(slot)
     if (!taken) return error(403, 'not_seated', 'ticket seat is not in this match')
     if (taken !== claims.playerId) return error(409, 'seat_taken', `${slot} is already seated`)
+    try {
+      assertTicketControl(match, claims)
+    } catch (err) {
+      return error(
+        (err as { status?: number }).status ?? 409,
+        (err as { code?: string }).code ?? 'control_not_owned',
+        err instanceof Error ? err.message : 'ticket does not control this seat',
+      )
+    }
+    if (match.status === 'ended') return error(409, 'match_ended', 'match has ended')
     wake(match)
     const role = seatOf(match, claims.playerId)
     if (!role) return error(409, 'not_playing', 'match has no role for this ticket')
@@ -537,6 +732,7 @@ export function createRiichiApp(config: RiichiConfig) {
       if (!match) return error(404, 'no_match', 'unknown match')
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated in this match')
+      assertTicketControl(match, claims)
       return c.json(await viewFor(match, viewSeat))
     } catch (err) {
       const status = (err as { status?: number }).status ?? 401
@@ -551,6 +747,7 @@ export function createRiichiApp(config: RiichiConfig) {
       if (!match) return error(404, 'no_match', 'unknown match')
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated in this match')
+      assertTicketControl(match, claims)
       if (match.status === 'waiting') return error(409, 'not_playing', 'match is not in playing state')
       const role = seatOf(match, claims.playerId)
       if (!role) return error(409, 'not_playing', 'match is not in playing state')
@@ -581,6 +778,7 @@ export function createRiichiApp(config: RiichiConfig) {
       if (!match) return error(404, 'no_match', 'unknown match')
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated in this match')
+      assertTicketControl(match, claims)
       return error(409, 'not_waiting', 'ready is not a start gate')
     } catch (err) {
       const status = (err as { status?: number }).status ?? 401
@@ -595,6 +793,7 @@ export function createRiichiApp(config: RiichiConfig) {
       if (!match) return error(404, 'no_match', 'unknown match')
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated in this match')
+      assertTicketControl(match, claims)
       await flushEvents(match)
       const body = await c.req.json().catch(() => ({})) as { timeoutSeconds?: number }
       const timeoutMs = Math.min(30, Math.max(1, body.timeoutSeconds ?? 8)) * 1000
@@ -607,11 +806,18 @@ export function createRiichiApp(config: RiichiConfig) {
         }, timeoutMs)
         const onWake = () => {
           clearTimeout(timer)
+          match.waiters = match.waiters.filter((w) => w !== onWake)
           resolve()
         }
         match.waiters.push(onWake)
+        try {
+          assertTicketControl(match, claims)
+        } catch {
+          onWake()
+        }
       })
-      return c.json(await viewFor(match, slotOf(match, claims.playerId)!))
+      assertTicketControl(match, claims)
+      return c.json(await viewFor(match, viewSeat))
     } catch (err) {
       const status = (err as { status?: number }).status ?? 401
       return error(status, (err as { code?: string }).code ?? 'unauthorized', err instanceof Error ? err.message : 'unauthorized')
@@ -624,41 +830,56 @@ export function createRiichiApp(config: RiichiConfig) {
       const match = matches.get(claims.matchId)
       if (!match) return error(404, 'no_match', 'unknown match')
       if (!slotOf(match, claims.playerId)) return error(403, 'not_seated', 'player is not seated in this match')
-      if (match.status !== 'playing') return error(409, 'not_playing', 'match is not in playing state')
-      const seat = seatOf(match, claims.playerId)
-      if (!seat) return error(409, 'not_playing', 'match is not in playing state')
-      await flushEvents(match)
       const action = await c.req.json() as Record<string, unknown>
-      if (typeof action.type !== 'string') {
-        const snap = await refreshSnap(match, enginePlayerOf(seat))
-        return error(400, 'illegal_action', 'expected an action object with type', {
-          legalActions: snap?.legalActions ?? [],
-          spectatorUrl: specUrl(match.matchId),
-        })
-      }
-      try {
-        const snap = await config.engine.act(match.matchId, enginePlayerOf(seat), action)
-        match.lastError = undefined
-        match.lastSnap = snap
-        match.plyCount = snap.plyCount
-        if (snap.events.length) match.eventsBySeat.set(seat, snap.events)
-        applyEngineEnd(match, snap)
-      } catch (err) {
-        const code = err instanceof EngineError ? err.code : 'illegal_action'
-        const message = err instanceof Error ? err.message : 'illegal_action'
-        match.lastError = { code, message }
-        const legal = err instanceof EngineError && err.legalActions ? err.legalActions : (await refreshSnap(match, enginePlayerOf(seat)))?.legalActions ?? []
-        return error(400, code, message, {
-          legalActions: legal,
-          spectatorUrl: specUrl(match.matchId),
-        })
-      }
-      wake(match)
-      await maybeEnd(match)
-      return c.json(await viewFor(match, slotOf(match, claims.playerId)!))
+      const view = await transition(match, async () => {
+        assertTicketControl(match, claims)
+        if (match.status !== 'playing') {
+          throw Object.assign(new Error('match is not in playing state'), { status: 409, code: 'not_playing' })
+        }
+        const seat = seatOf(match, claims.playerId)
+        if (!seat) {
+          throw Object.assign(new Error('match is not in playing state'), { status: 409, code: 'not_playing' })
+        }
+        await flushEvents(match)
+        if (typeof action.type !== 'string') {
+          const snap = await refreshSnap(match, enginePlayerOf(seat))
+          throw Object.assign(new Error('expected an action object with type'), {
+            status: 400,
+            code: 'illegal_action',
+            legalActions: snap?.legalActions ?? [],
+            spectatorUrl: specUrl(match.matchId),
+          })
+        }
+        try {
+          await applyMatchAction(match, seat, action)
+        } catch (err) {
+          const code = err instanceof EngineError ? err.code : 'illegal_action'
+          const message = err instanceof Error ? err.message : 'illegal_action'
+          match.lastError = { code, message }
+          const legalActions = err instanceof EngineError && err.legalActions
+            ? err.legalActions
+            : (await refreshSnap(match, enginePlayerOf(seat)))?.legalActions ?? []
+          throw Object.assign(err instanceof Error ? err : new Error(message), {
+            status: 400,
+            code,
+            legalActions,
+            spectatorUrl: specUrl(match.matchId),
+          })
+        }
+        scheduleBot(match)
+        return viewFor(match, slotOf(match, claims.playerId)!)
+      })
+      return c.json(view)
     } catch (err) {
       const status = (err as { status?: number }).status ?? 401
-      return error(status, (err as { code?: string }).code ?? 'unauthorized', err instanceof Error ? err.message : 'unauthorized')
+      const legalActions = (err as { legalActions?: unknown[] }).legalActions
+      const spectatorUrl = (err as { spectatorUrl?: string }).spectatorUrl
+      return error(
+        status,
+        (err as { code?: string }).code ?? 'unauthorized',
+        err instanceof Error ? err.message : 'unauthorized',
+        legalActions ? { legalActions, spectatorUrl } : undefined,
+      )
     }
   })
 
@@ -669,8 +890,8 @@ export function createRiichiApp(config: RiichiConfig) {
       if (!match) return error(404, 'no_match', 'unknown match')
       const viewSeat = slotOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated')
-      await applyDeparture(match, claims.playerId, 'leave')
-      return c.json(await viewFor(match, slotOf(match, claims.playerId) ?? viewSeat))
+      assertTicketControl(match, claims)
+      return error(409, 'platform_departure_required', 'leave must be delivered through the platform')
     } catch (err) {
       const status = (err as { status?: number }).status ?? 401
       return error(status, (err as { code?: string }).code ?? 'unauthorized', err instanceof Error ? err.message : 'unauthorized')
@@ -684,7 +905,7 @@ export function createRiichiApp(config: RiichiConfig) {
         matchId: 'probe',
         status: 'waiting',
         spectatorUrl: specUrl('probe'),
-        observation: emptyObservation() as PlayerView['observation'],
+        observation: emptyObservation() as unknown as PlayerView['observation'],
       }
       return c.json(body)
     }
@@ -699,7 +920,7 @@ export function createRiichiApp(config: RiichiConfig) {
       matchId: match.matchId,
       status: match.status,
       spectatorUrl: specUrl(match.matchId),
-      observation: observationOf(match) as PlayerView['observation'],
+      observation: observationOf(match) as unknown as PlayerView['observation'],
       ended: match.outcome,
       roster: rosterList(match),
     }

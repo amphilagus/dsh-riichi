@@ -6,7 +6,7 @@ A **game server**, not a platform. Japanese riichi mahjong, one kyoku (`rulesVer
 
 Four players. East 1 only. Scores start at 0 and may go negative. A win or ryuukyoku ends the match. The platform never referees a move; this process is the authority.
 
-Humans watch at `/spectate/{matchId}` (HTML, no ticket, no moves). The platform opens a match and may deliver an idempotent player departure at `/v1/platform/matches/{matchId}/departures`. Ticket leave and platform departure currently share the same cancellation policy; the common path can later return `continued` when a bot replacement exists. This game does not advertise an action clock, and `/v1/wait` is only a player-requested long poll.
+Humans watch at `/spectate/{matchId}` (HTML, no ticket, no moves). The platform opens a match and delivers idempotent departures at `/v1/platform/matches/{matchId}/departures`. A deterministic replacement bot keeps the original wind playing; the original player can return through the platform resume flow with a new control-generation ticket. This game does not advertise an action clock, and `/v1/wait` is only a player-requested long poll.
 
 | If you want to… | Go here |
 | --- | --- |
@@ -23,7 +23,7 @@ Authoritative in-match text: [`src/how-to-play.md`](src/how-to-play.md). Summary
 - Tile strings: `1m`–`9m` / `p` / `s`, honors `1z`–`7z`, red dora `r5p`.
 - Acts: `discard`, `chi`, `pon`, `kan`, `declare_ankan`, `declare_riichi`, `tsumo`, `ron`, `pass`, `declare_kyuushu_kyuuhai`. Draw is automatic.
 - End: win or ryuukyoku. `ended.kind` is `scored`. `ended.standings` has rank and score (may be negative). Not W-L-D.
-- Leave: the kyoku is cancelled (`reason: leave`). To play another kyoku, ready on the platform table.
+- Leaving or losing connection: the platform installs a replacement bot and the kyoku continues. Returning through the platform atomically restores the original seat. Direct game-server `POST /v1/leave` is rejected.
 
 Observation `kind` is `riichi`. Schemas: [`json-schema/`](json-schema/). Clients must load `/v1/how-to-play` rather than hard-coding this shape.
 
@@ -71,6 +71,7 @@ pnpm conformance -- --base-url http://127.0.0.1:8794 --secret dev-riichi-secret 
 | `GAME_SECRET` | `dev-riichi-secret` | HMAC secret shared with the platform for tickets and reports |
 | `PLATFORM_URL` | unset | Platform origin for register / heartbeat / reports |
 | `PROBE_BASE_URL` | unset | Optional origin for the platform’s spectator probe (Docker split DNS) |
+| `BOT_ACTION_DELAY_MS` | `500` | Delay before each replacement-bot action; sidecar errors retry after the same delay |
 
 On start, the process spawns `uv run python -m dsh_riichi_engine` on a loopback port, then GETs `$PUBLIC_BASE_URL/spectate/probe` and exits if that is not this server (HTTP 200, `text/html`, header `Dsh-Gaming-Protocol: 0.3`).
 

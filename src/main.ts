@@ -16,6 +16,7 @@ const config: RiichiConfig = {
   publicBaseUrl: process.env.PUBLIC_BASE_URL ?? `http://127.0.0.1:${DEFAULT_PORT}`,
   platformUrl: process.env.PLATFORM_URL,
   engine: sidecar.client,
+  botActionDelayMs: Number(process.env.BOT_ACTION_DELAY_MS ?? 500),
 }
 
 const port = Number(process.env.PORT ?? DEFAULT_PORT)

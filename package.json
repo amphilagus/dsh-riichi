@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "tsx src/main.ts",
     "start": "tsx src/main.ts",
-    "test": "tsx --test src/server.test.ts",
+    "test": "tsx --test src/bot.test.ts src/server.test.ts",
     "test:engine": "uv run --directory engine pytest",
     "conformance": "tsx src/conformance.ts"
   },

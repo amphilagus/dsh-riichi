@@ -3,12 +3,13 @@ import test from 'node:test'
 import { DEFAULT_TICKET_TTL_SECONDS, signTicket } from 'dsh-gaming-protocol'
 import { MemoryEngineClient } from './memory-engine.ts'
 import { createRiichiApp, lastFiveFromCard } from './server.ts'
+import type { RiichiAct } from './types.ts'
 import { RIICHI_RULES_VERSION, RIICHI_SLUG } from './version.ts'
 
 const secret = 'test-riichi-secret'
 const publicBaseUrl = 'http://127.0.0.1:8794'
 
-function ticket(seat: string, matchId: string, playerId: string) {
+function ticket(seat: string, matchId: string, playerId: string, resumeDepartureId?: string) {
   return signTicket(secret, {
     iss: 'test',
     playerId,
@@ -17,15 +18,21 @@ function ticket(seat: string, matchId: string, playerId: string) {
     gameSlug: RIICHI_SLUG,
     seat,
     exp: Math.floor(Date.now() / 1000) + DEFAULT_TICKET_TTL_SECONDS,
+    ...(resumeDepartureId ? { resumeDepartureId } : {}),
   })
 }
 
-function appWith(random: () => number = () => 0.9) {
+function appWith(
+  random: () => number = () => 0.9,
+  botActionDelayMs = 10_000,
+  engine = new MemoryEngineClient(),
+) {
   return createRiichiApp({
     secret,
     publicBaseUrl,
-    engine: new MemoryEngineClient(),
+    engine,
     random,
+    botActionDelayMs,
   })
 }
 
@@ -81,6 +88,31 @@ async function seatFour(app: ReturnType<typeof createRiichiApp>['app'], matchId:
   return toks
 }
 
+async function waitUntil(predicate: () => boolean, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for condition')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+class PausingMemoryEngine extends MemoryEngineClient {
+  private markStarted!: () => void
+  private allowAction!: () => void
+  readonly actionStarted = new Promise<void>((resolve) => { this.markStarted = resolve })
+  private readonly actionAllowed = new Promise<void>((resolve) => { this.allowAction = resolve })
+
+  releaseAction() {
+    this.allowAction()
+  }
+
+  override async act(matchId: string, player: number, action: RiichiAct | Record<string, unknown>) {
+    this.markStarted()
+    await this.actionAllowed
+    return super.act(matchId, player, action)
+  }
+}
+
 test('how-to-play is public in-match docs plus actSchema', async () => {
   const { app } = appWith()
   const res = await json(app, '/v1/how-to-play')
@@ -124,6 +156,7 @@ test('meta advertises spectator template and protocol header', async () => {
   assert.equal(body.maxPlayers, 4)
   assert.ok(body.spectatorUrlTemplate.includes('{matchId}'))
   assert.ok(body.capabilities.includes('spectate'))
+  assert.equal(body.capabilities.includes('leave'), false)
   assert.equal(body.watchSurface?.fit, 'contain')
   assert.equal(body.watchSurface?.aspectRatio, '16 / 9')
   assert.equal((body as { scoring?: { kind?: string } }).scoring?.kind, 'score')
@@ -300,37 +333,240 @@ test('wrong-game ticket and seat collision', async () => {
   assert.equal((await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: b }) })).status, 409)
 })
 
-test('leave cancels the kyoku', async () => {
+test('direct game leave requires the platform departure path', async () => {
   const { app } = appWith()
   const matchId = 'mt_leave'
   const toks = await seatFour(app, matchId)
   const left = await json(app, '/v1/leave', { method: 'POST', headers: auth(toks[0]), body: '{}' })
-  assert.equal(left.status, 200)
-  const body = left.body as { status: string; ended?: { kind?: string; reason?: string } }
-  assert.equal(body.status, 'ended')
-  assert.equal(body.ended?.kind, 'cancelled')
-  assert.equal(body.ended?.reason, 'leave')
+  assert.equal(left.status, 409)
+  assert.equal((left.body as { error: { code: string } }).error.code, 'platform_departure_required')
+  const view = await json(app, '/v1/view', { headers: auth(toks[0]) })
+  assert.equal((view.body as { status: string }).status, 'playing')
 })
 
-test('platform departure uses the same cancellation policy and is idempotent', async () => {
+test('platform departure installs a replacement and replays the original resolution', async () => {
   const { app } = appWith()
   const matchId = 'mt_platform_departure'
   await seatFour(app, matchId)
   const path = `/v1/platform/matches/${matchId}/departures`
-  const request = { departureId: 'dp_riichi_1', playerId: 'pl_0', reason: 'presence_timeout' }
+  const request = { departureId: 'dp_riichi_1', playerId: 'pl_0', reason: 'agent_unresponsive' }
   assert.equal((await json(app, path, { method: 'POST', body: JSON.stringify(request) })).status, 401)
   const departed = await json(app, path, {
     method: 'POST', headers: auth(secret), body: JSON.stringify(request),
   })
-  assert.deepEqual(departed.body, { ok: true, resolution: 'ended' })
-  const ended = await json(app, '/v1/view', { headers: auth(ticket('2', matchId, 'pl_1')) })
-  const outcome = (ended.body as { ended?: { kind?: string; reason?: string } }).ended
-  assert.equal(outcome?.kind, 'cancelled')
-  assert.equal(outcome?.reason, 'presence_timeout')
+  assert.deepEqual(departed.body, { ok: true, resolution: 'continued' })
+  const old = await json(app, '/v1/view', { headers: auth(ticket('1', matchId, 'pl_0')) })
+  assert.equal(old.status, 409)
+  assert.equal((old.body as { error: { code: string } }).error.code, 'control_not_owned')
   const duplicate = await json(app, path, {
     method: 'POST', headers: auth(secret), body: JSON.stringify(request),
   })
-  assert.deepEqual(duplicate.body, { ok: true, duplicate: true, resolution: 'already_resolved' })
+  assert.deepEqual(duplicate.body, { ok: true, duplicate: true, resolution: 'continued' })
+})
+
+test('replacement bot takes one legal action for the departed seat', async () => {
+  const { app, matches } = appWith(() => 0.9, 0)
+  const matchId = 'mt_bot_action'
+  await seatFour(app, matchId)
+  const departed = await json(app, `/v1/platform/matches/${matchId}/departures`, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify({ departureId: 'dep_bot_action', playerId: 'pl_0', reason: 'presence_timeout' }),
+  })
+  assert.deepEqual(departed.body, { ok: true, resolution: 'continued' })
+  await waitUntil(() => matches.get(matchId)!.plyCount > 0)
+  assert.equal(matches.get(matchId)!.status, 'playing')
+})
+
+test('duplicate departure does not schedule a duplicate replacement action', async () => {
+  const { app, matches } = appWith(() => 0.9, 10)
+  const matchId = 'mt_bot_duplicate'
+  await seatFour(app, matchId)
+  const path = `/v1/platform/matches/${matchId}/departures`
+  const request = { departureId: 'dep_bot_duplicate', playerId: 'pl_0', reason: 'logout' }
+  await json(app, path, { method: 'POST', headers: auth(secret), body: JSON.stringify(request) })
+  const duplicate = await json(app, path, { method: 'POST', headers: auth(secret), body: JSON.stringify(request) })
+  assert.deepEqual(duplicate.body, { ok: true, duplicate: true, resolution: 'continued' })
+  await waitUntil(() => matches.get(matchId)!.plyCount === 1)
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(matches.get(matchId)!.plyCount, 1)
+})
+
+test('four replacement bots can finish a finite memory-engine round', async () => {
+  const engine = new MemoryEngineClient({ maxPly: 16 })
+  const { app, matches } = appWith(() => 0.9, 0, engine)
+  const matchId = 'mt_all_bots'
+  await seatFour(app, matchId)
+  for (let i = 0; i < 4; i++) {
+    const response = await json(app, `/v1/platform/matches/${matchId}/departures`, {
+      method: 'POST',
+      headers: auth(secret),
+      body: JSON.stringify({ departureId: `dep_all_bots_${i}`, playerId: `pl_${i}`, reason: 'logout' }),
+    })
+    assert.equal(response.status, 200)
+  }
+  await waitUntil(() => matches.get(matchId)!.status === 'ended', 5000)
+  assert.equal(matches.get(matchId)!.outcome?.kind, 'scored')
+})
+
+test('accepted resume cancels a pending replacement action', async () => {
+  const { app, matches } = appWith(() => 0.9, 40)
+  const matchId = 'mt_resume_race'
+  await seatFour(app, matchId)
+  const departureId = 'dep_resume_race'
+  await json(app, `/v1/platform/matches/${matchId}/departures`, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify({ departureId, playerId: 'pl_0', reason: 'logout' }),
+  })
+  const resumed = await json(app, `/v1/platform/matches/${matchId}/resume`, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify({ playerId: 'pl_0', seat: '1', resumeDepartureId: departureId }),
+  })
+  assert.equal(resumed.status, 200)
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.equal(matches.get(matchId)!.plyCount, 0)
+})
+
+test('an already-started replacement action finishes before the resume commit point', async () => {
+  const engine = new PausingMemoryEngine()
+  const { app, matches } = appWith(() => 0.9, 0, engine)
+  const matchId = 'mt_resume_inflight'
+  await seatFour(app, matchId)
+  const departureId = 'dep_resume_inflight'
+  await json(app, `/v1/platform/matches/${matchId}/departures`, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify({ departureId, playerId: 'pl_0', reason: 'agent_unresponsive' }),
+  })
+  await engine.actionStarted
+
+  const resuming = json(app, `/v1/platform/matches/${matchId}/resume`, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify({ playerId: 'pl_0', seat: '1', resumeDepartureId: departureId }),
+  })
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.equal(matches.get(matchId)!.plyCount, 0)
+  engine.releaseAction()
+  const resumed = await resuming
+  assert.equal(resumed.status, 200)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(matches.get(matchId)!.plyCount, 1)
+})
+
+test('continued departure revokes private access and resume accepts only the current generation', async () => {
+  const { app } = appWith(() => 0.9)
+  const matchId = 'mt_resume_generation'
+  const toks = await seatFour(app, matchId)
+  const departurePath = `/v1/platform/matches/${matchId}/departures`
+  const resumePath = `/v1/platform/matches/${matchId}/resume`
+  const dep1 = { departureId: 'dep_generation_1', playerId: 'pl_0', reason: 'logout' }
+  assert.deepEqual((await json(app, departurePath, {
+    method: 'POST', headers: auth(secret), body: JSON.stringify(dep1),
+  })).body, { ok: true, resolution: 'continued' })
+
+  for (const [path, init] of [
+    ['/v1/session', { method: 'POST', body: JSON.stringify({ ticket: toks[0] }) }],
+    ['/v1/view', { headers: auth(toks[0]!) }],
+    ['/v1/wait', { method: 'POST', headers: auth(toks[0]!), body: '{}' }],
+    ['/v1/query', { method: 'POST', headers: auth(toks[0]!), body: JSON.stringify({ name: 'table' }) }],
+    ['/v1/act', { method: 'POST', headers: auth(toks[0]!), body: JSON.stringify({ type: 'discard', tile: '1m' }) }],
+    ['/v1/leave', { method: 'POST', headers: auth(toks[0]!), body: '{}' }],
+    ['/v1/ready', { method: 'POST', headers: auth(toks[0]!), body: '{}' }],
+  ] as Array<[string, RequestInit]>) {
+    const rejected = await json(app, path, init)
+    assert.equal(rejected.status, 409, path)
+    assert.equal((rejected.body as { error: { code: string } }).error.code, 'control_not_owned', path)
+  }
+
+  const staleBeforeResume = await json(app, resumePath, {
+    method: 'POST', headers: auth(secret),
+    body: JSON.stringify({ playerId: 'pl_0', seat: '1', resumeDepartureId: 'older_departure' }),
+  })
+  assert.equal(staleBeforeResume.status, 409)
+  assert.equal((staleBeforeResume.body as { error: { code: string } }).error.code, 'stale_resume_generation')
+  const wrongSeat = await json(app, resumePath, {
+    method: 'POST', headers: auth(secret),
+    body: JSON.stringify({ playerId: 'pl_0', seat: '2', resumeDepartureId: dep1.departureId }),
+  })
+  assert.equal(wrongSeat.status, 409)
+  assert.equal((wrongSeat.body as { error: { code: string } }).error.code, 'resume_identity_mismatch')
+  const wrongPlayer = await json(app, resumePath, {
+    method: 'POST', headers: auth(secret),
+    body: JSON.stringify({ playerId: 'pl_1', seat: '1', resumeDepartureId: dep1.departureId }),
+  })
+  assert.equal(wrongPlayer.status, 409)
+  assert.equal((wrongPlayer.body as { error: { code: string } }).error.code, 'resume_identity_mismatch')
+
+  const restored = await json(app, resumePath, {
+    method: 'POST', headers: auth(secret),
+    body: JSON.stringify({ playerId: 'pl_0', seat: '1', resumeDepartureId: dep1.departureId }),
+  })
+  assert.deepEqual(restored.body, {
+    ok: true,
+    controlState: 'human',
+    resumeDepartureId: dep1.departureId,
+  })
+  const duplicateResume = await json(app, resumePath, {
+    method: 'POST', headers: auth(secret),
+    body: JSON.stringify({ playerId: 'pl_0', seat: '1', resumeDepartureId: dep1.departureId }),
+  })
+  assert.deepEqual(duplicateResume.body, {
+    ok: true,
+    duplicate: true,
+    controlState: 'human',
+    resumeDepartureId: dep1.departureId,
+  })
+  const current = ticket('1', matchId, 'pl_0', dep1.departureId)
+  assert.equal((await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: current }) })).status, 200)
+  assert.equal((await json(app, '/v1/view', { headers: auth(current) })).status, 200)
+
+  const dep2 = { departureId: 'dep_generation_2', playerId: 'pl_0', reason: 'presence_timeout' }
+  assert.equal((await json(app, departurePath, {
+    method: 'POST', headers: auth(secret), body: JSON.stringify(dep2),
+  })).status, 200)
+  const stale = await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: current }) })
+  assert.equal(stale.status, 409)
+  assert.equal((stale.body as { error: { code: string } }).error.code, 'stale_resume_generation')
+})
+
+test('a waiting old ticket is rechecked after departure wakes it', async () => {
+  const { app, matches } = appWith(() => 0.9)
+  const matchId = 'mt_wait_generation'
+  const toks = await seatFour(app, matchId)
+  const waiting = json(app, '/v1/wait', {
+    method: 'POST',
+    headers: auth(toks[1]),
+    body: JSON.stringify({ timeoutSeconds: 5 }),
+  })
+  await waitUntil(() => matches.get(matchId)!.waiters.length === 1)
+  await json(app, `/v1/platform/matches/${matchId}/departures`, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify({ departureId: 'dep_wait_generation', playerId: 'pl_1', reason: 'presence_timeout' }),
+  })
+  const rejected = await waiting
+  assert.equal(rejected.status, 409)
+  assert.equal((rejected.body as { error: { code: string } }).error.code, 'control_not_owned')
+})
+
+test('departure id conflicts do not change the original replay', async () => {
+  const { app } = appWith()
+  const matchId = 'mt_departure_conflict'
+  await seatFour(app, matchId)
+  const path = `/v1/platform/matches/${matchId}/departures`
+  const first = { departureId: 'dep_conflict', playerId: 'pl_0', reason: 'logout' }
+  assert.equal((await json(app, path, { method: 'POST', headers: auth(secret), body: JSON.stringify(first) })).status, 200)
+  const conflict = await json(app, path, {
+    method: 'POST', headers: auth(secret), body: JSON.stringify({ ...first, playerId: 'pl_1' }),
+  })
+  assert.equal(conflict.status, 409)
+  assert.equal((conflict.body as { error: { code: string } }).error.code, 'departure_id_conflict')
+  assert.deepEqual((await json(app, path, {
+    method: 'POST', headers: auth(secret), body: JSON.stringify(first),
+  })).body, { ok: true, duplicate: true, resolution: 'continued' })
 })
 
 test('session without platform-start does not create a match', async () => {
