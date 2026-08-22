@@ -9,7 +9,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
 
-from dsh_riichi_engine.adapter import ActError, MatchSession, empty_observation
+from dsh_riichi_engine.adapter import (
+    ActError,
+    EngineInvariantError,
+    MatchSession,
+    empty_observation,
+)
 
 STORE_LOCK = threading.Lock()
 MATCHES: dict[str, MatchSession] = {}
@@ -57,7 +62,12 @@ class EngineHandler(BaseHTTPRequestHandler):
             if not match:
                 _send(self, 404, {"error": {"code": "no_match", "message": "unknown match"}})
                 return
-            _send(self, 200, match.snapshot(None))
+            try:
+                snapshot = match.snapshot(None)
+            except EngineInvariantError as err:
+                _send(self, 500, {"error": {"code": "engine_invalid_state", "message": str(err)}})
+                return
+            _send(self, 200, snapshot)
             return
         if len(parts) == 4 and parts[0] == "matches" and parts[2] == "player":
             match_id = parts[1]
@@ -74,7 +84,12 @@ class EngineHandler(BaseHTTPRequestHandler):
             if not match:
                 _send(self, 404, {"error": {"code": "no_match", "message": "unknown match"}})
                 return
-            _send(self, 200, match.snapshot(player))
+            try:
+                snapshot = match.snapshot(player)
+            except EngineInvariantError as err:
+                _send(self, 500, {"error": {"code": "engine_invalid_state", "message": str(err)}})
+                return
+            _send(self, 200, snapshot)
             return
         _send(self, 404, {"error": {"code": "not_found", "message": "unknown path"}})
 
@@ -124,6 +139,13 @@ class EngineHandler(BaseHTTPRequestHandler):
                             "error": {"code": err.code, "message": err.message},
                             "legalActions": match.legal_actions(player),
                         },
+                    )
+                    return
+                except EngineInvariantError as err:
+                    _send(
+                        self,
+                        500,
+                        {"error": {"code": "engine_invalid_state", "message": str(err)}},
                     )
                     return
             _send(self, 200, snap)

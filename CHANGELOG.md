@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added-kan now opens a real chankan `ron`/`pass` response window before the meld changes or a rinshan tile is drawn. Chankan and rinshan wins now settle scores, enter a terminal phase, report specific outcome details, and attribute win events to the actual winner.
 - Completed kyoku state is now durably written before platform delivery. Historical spectator JSON/HTML/embed views survive restart, and the exact signed `match_ended` event is retried from a file outbox until HTTP 200. Riichi terminal outcomes include a settlement method, complete four-player standings, and display-safe win/draw details.
 - Spectator tiles now use the public-domain FluffyStuff SVG set, including honors, red fives, and tile backs. The watch UI gives wall count and dora indicators a clearer responsive layout.
 - Manifest `scoring.kind` is `score`. Completed matches report `ended.kind: scored` with standings (points may be negative), not W-L-D.

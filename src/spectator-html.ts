@@ -52,8 +52,12 @@ function spectatorScript(matchId: string, gameBaseUrl: string): string {
       const el = document.createElement('span');
       el.className = 'tile' + (extra ? ' ' + extra : '');
       const name = code && /^(r5[mps]|[1-9][mps]|[1-7]z)$/.test(code) ? code : 'back';
-      if (name === 'back') el.classList.add('back');
-      else el.title = code;
+      if (name === 'back') {
+        el.classList.add('back');
+        el.setAttribute('aria-label', '牌背');
+        return el;
+      }
+      el.title = code;
       const img = document.createElement('img');
       img.alt = code || '';
       img.src = tileBase + name + '.svg';
@@ -380,8 +384,8 @@ export function renderSpectatorHtml(
     }
     .tile.back {
       background: #e9a66f; border-color: #a95f38; padding: 0;
+      box-shadow: inset 0 1px 0 #f5c49c, inset 0 -2px 0 #cf8050;
     }
-    .tile.back img { object-fit: cover; }
     .tile.called { transform: rotate(90deg); margin: 0 0.18em; }
     .tile.last { box-shadow: 0 0 0 2px #e8c36a; }
     .tile.drawn { outline: 1px dashed #d4a84b; outline-offset: 1px; }

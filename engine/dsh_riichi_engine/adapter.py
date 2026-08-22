@@ -6,9 +6,11 @@ import random
 import threading
 from typing import Any, Optional
 
-from pyriichi import GameAction, GamePhase, RuleEngine, Tile, parse_tiles
+from pyriichi import GameAction, GamePhase, Tile, parse_tiles
 from pyriichi.errors import PyRiichiError, RuleError
 from pyriichi.hand import MeldType
+
+from dsh_riichi_engine.rule_engine import DshRuleEngine, EngineInvariantError
 
 ROLES = ("east", "south", "west", "north")
 RULES_VERSION = "riichi-kyoku-0.1"
@@ -110,7 +112,7 @@ class MatchSession:
         self.log: list[dict[str, Any]] = []
         self.terminal_method: str | None = None
         self.terminal_details: list[dict[str, Any]] = []
-        self.engine = RuleEngine(num_players=4)
+        self.engine = DshRuleEngine(num_players=4)
         self.engine.start_game()
         self.engine.game_state._scores = [0, 0, 0, 0]
         self._start_round(seed)
@@ -256,6 +258,7 @@ class MatchSession:
         }
 
     def snapshot(self, player: int | None) -> dict[str, Any]:
+        self._assert_progress_state()
         ended = self._ended()
         your_turn = False
         legal: list[dict[str, Any]] = []
@@ -303,14 +306,34 @@ class MatchSession:
             winners = [int(player) for player in result.winners]
             win_results = [result.win_results[player] for player in winners if player in result.win_results]
             is_tsumo = bool(win_results) and all(win.score_result.is_tsumo for win in win_results)
-            self.terminal_method = "Tsumo win" if is_tsumo else "Ron win"
+            win_kind = self.engine.last_win_kind
+            if win_kind == "chankan":
+                self.terminal_method = "Chankan win"
+            elif win_kind == "rinshan":
+                self.terminal_method = "Rinshan tsumo"
+            else:
+                self.terminal_method = "Tsumo win" if is_tsumo else "Ron win"
             details: list[dict[str, Any]] = [
-                {"label": "Win type", "value": "tsumo" if is_tsumo else "ron"},
+                {
+                    "label": "Win type",
+                    "value": win_kind or ("tsumo" if is_tsumo else "ron"),
+                },
                 {"label": "Winners", "value": ", ".join(self._role(player) for player in winners)},
             ]
-            if not is_tsumo and self.engine._last_discarded_player is not None:
+            if win_kind == "chankan" and self.engine.last_win_from is not None:
+                details.append(
+                    {
+                        "label": "Added-kan role",
+                        "value": self._role(self.engine.last_win_from),
+                    }
+                )
+            elif not is_tsumo and self.engine._last_discarded_player is not None:
                 details.append(
                     {"label": "Deal-in role", "value": self._role(self.engine._last_discarded_player)}
+                )
+            if self.engine.last_win_tile is not None:
+                details.append(
+                    {"label": "Winning tile", "value": str(self.engine.last_win_tile)}
                 )
             for player in winners:
                 win = result.win_results.get(player)
@@ -373,15 +396,17 @@ class MatchSession:
             )
         if result.winners:
             winners = [self._role(int(w)) for w in result.winners]
-            events.append(
-                {
-                    "ply": ply,
-                    "actor": actor,
-                    "kind": "win",
-                    "text": "win: " + ", ".join(winners),
-                    "data": {"winners": winners},
-                }
-            )
+            win_kind = self.engine.last_win_kind or "win"
+            for winner in winners:
+                events.append(
+                    {
+                        "ply": ply,
+                        "actor": winner,
+                        "kind": "win",
+                        "text": f"win: {winner}",
+                        "data": {"winners": winners, "type": win_kind},
+                    }
+                )
         if result.ryuukyoku:
             rtype = result.ryuukyoku.ryuukyoku_type
             code = _action_code(rtype) if rtype is not None else "exhaustive_draw"
@@ -451,12 +476,28 @@ class MatchSession:
             result = self.engine.execute_action(player, game_action, tile=tile, **kwargs)
         except (RuleError, PyRiichiError, ValueError) as err:
             raise ActError("illegal_action", str(err)) from err
+        self._assert_action_result(result)
         self.ply_count += 1
         self.last_events = self._events_from_result(player, action, result)
         self.log.extend(self.last_events)
         if self._ended():
             self._capture_terminal_summary(result)
         return self.snapshot(player)
+
+    def _assert_action_result(self, result: Any) -> None:
+        if result.winners:
+            winners = {int(player) for player in result.winners}
+            if set(result.win_results) != winners or not self._ended():
+                raise EngineInvariantError(
+                    "winning result is missing scores or a terminal phase"
+                )
+        self._assert_progress_state()
+
+    def _assert_progress_state(self) -> None:
+        if self.engine.get_phase() == GamePhase.PLAYING and not self.engine.waiting_for_actions:
+            raise EngineInvariantError(
+                "playing engine has no waiting players"
+            )
 
     def _kans(self, hand: Any) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []

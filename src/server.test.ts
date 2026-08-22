@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { DEFAULT_TICKET_TTL_SECONDS, signTicket } from 'dsh-gaming-protocol'
 import { MemoryEngineClient } from './memory-engine.ts'
 import { createRiichiApp, lastFiveFromCard, type RiichiConfig } from './server.ts'
-import type { RiichiAct } from './types.ts'
+import type { EngineSnapshot, RiichiAct } from './types.ts'
 import { RIICHI_RULES_VERSION, RIICHI_SLUG } from './version.ts'
 
 const secret = 'test-riichi-secret'
@@ -119,6 +119,26 @@ class PausingMemoryEngine extends MemoryEngineClient {
   }
 }
 
+class WinnerActorMemoryEngine extends MemoryEngineClient {
+  override async act(
+    matchId: string,
+    player: number,
+    action: RiichiAct | Record<string, unknown>,
+  ): Promise<EngineSnapshot> {
+    const snap = await super.act(matchId, player, action)
+    return {
+      ...snap,
+      events: [{
+        ply: snap.plyCount,
+        actor: 'north',
+        kind: 'win',
+        text: 'win: north',
+        data: { winners: ['north'], type: 'chankan' },
+      }],
+    }
+  }
+}
+
 test('how-to-play is public in-match docs plus actSchema', async () => {
   const { app } = appWith()
   const res = await json(app, '/v1/how-to-play')
@@ -222,6 +242,7 @@ test('spectator HTML has no move controls', async () => {
   assert.ok(html.includes('data-seat="north"'))
   assert.ok(html.includes('data-pov="east"'))
   assert.ok(html.includes('/tiles/'))
+  assert.ok(html.includes("el.setAttribute('aria-label', '牌背')"))
   assert.ok(html.includes('宝牌'))
   assert.ok(html.includes('立直'))
   assert.ok(html.includes('余牌'))
@@ -287,6 +308,41 @@ test('platform-start assigns winds; east discards; illegal act 400', async () =>
   })
   assert.equal(bad.status, 400)
   assert.ok(Array.isArray((bad.body as { legalActions?: unknown[] }).legalActions))
+})
+
+test('engine events are related by their actual actor, not the action caller', async () => {
+  const { app } = appWith(() => 0.9, 10_000, new WinnerActorMemoryEngine())
+  const matchId = 'mt_event_actor'
+  const toks = await seatFour(app, matchId)
+  const views = await Promise.all(toks.map(async (tok) => ({
+    tok,
+    view: (await json(app, '/v1/view', { headers: auth(tok) })).body as {
+      role: string
+      legalActions: RiichiAct[]
+    },
+  })))
+  const east = views.find(({ view }) => view.role === 'east')!
+  const north = views.find(({ view }) => view.role === 'north')!
+
+  const acted = await json(app, '/v1/act', {
+    method: 'POST',
+    headers: auth(east.tok),
+    body: JSON.stringify(east.view.legalActions[0]),
+  })
+  assert.equal(acted.status, 200, JSON.stringify(acted.body))
+
+  const eastAfter = (await json(app, '/v1/view', { headers: auth(east.tok) })).body as {
+    events: Array<{ actor: string; relation: string; kind: string }>
+  }
+  const northAfter = (await json(app, '/v1/view', { headers: auth(north.tok) })).body as {
+    events: Array<{ actor: string; relation: string; kind: string }>
+  }
+  assert.ok(eastAfter.events.some((event) => (
+    event.actor === 'north' && event.kind === 'win' && event.relation === 'other'
+  )))
+  assert.ok(northAfter.events.some((event) => (
+    event.actor === 'north' && event.kind === 'win' && event.relation === 'self'
+  )))
 })
 
 test('spectator JSON is god view; player view keeps fog', async () => {

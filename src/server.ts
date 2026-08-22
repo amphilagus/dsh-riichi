@@ -583,7 +583,15 @@ export function createRiichiApp(config: RiichiConfig) {
     match.lastError = undefined
     match.lastSnap = snap
     match.plyCount = snap.plyCount
-    if (snap.events.length) match.eventsBySeat.set(role, snap.events)
+    const eventsByActor = new Map<string, typeof snap.events>()
+    for (const event of snap.events) {
+      const actorEvents = eventsByActor.get(event.actor) ?? []
+      actorEvents.push(event)
+      eventsByActor.set(event.actor, actorEvents)
+    }
+    for (const [actor, actorEvents] of eventsByActor) {
+      match.eventsBySeat.set(actor, actorEvents)
+    }
     persistEngineEnd(match, snap)
     wake(match)
     await maybeEnd(match)
@@ -1028,6 +1036,13 @@ export function createRiichiApp(config: RiichiConfig) {
         try {
           await applyMatchAction(match, seat, action)
         } catch (err) {
+          if (err instanceof EngineError && err.code === 'engine_invalid_state') {
+            throw Object.assign(err, {
+              status: 500,
+              code: 'match_transition_failed',
+              spectatorUrl: match.spectatorUrl,
+            })
+          }
           if (!(err instanceof EngineError)) {
             throw Object.assign(err instanceof Error ? err : new Error('match transition failed'), {
               status: 500,
